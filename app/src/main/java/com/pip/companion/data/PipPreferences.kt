@@ -18,7 +18,9 @@ private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(na
 data class PipSettings(
     val apiKey: String = "",
     val modelId: String = "gemini-4-hydrogen",
+    val fastThinking: Boolean = true,
     val voiceEnabled: Boolean = true,
+    val voiceName: String = "",
     val walkthroughMode: Boolean = false,
     val alwaysShowBubble: Boolean = false,
     val shizukuEnabled: Boolean = true,
@@ -54,7 +56,9 @@ class PipPreferences(private val context: Context) {
     private object Keys {
         val API_KEY = stringPreferencesKey("api_key")
         val MODEL_ID = stringPreferencesKey("model_id")
+        val FAST_THINKING = booleanPreferencesKey("fast_thinking")
         val VOICE_ENABLED = booleanPreferencesKey("voice_enabled")
+        val VOICE_NAME = stringPreferencesKey("voice_name")
         val WALKTHROUGH_MODE = booleanPreferencesKey("walkthrough_mode")
         val ALWAYS_SHOW_BUBBLE = booleanPreferencesKey("always_show_bubble")
         val SHIZUKU_ENABLED = booleanPreferencesKey("shizuku_enabled")
@@ -66,7 +70,9 @@ class PipPreferences(private val context: Context) {
         PipSettings(
             apiKey = prefs[Keys.API_KEY] ?: "",
             modelId = prefs[Keys.MODEL_ID] ?: "gemini-4-hydrogen",
+            fastThinking = prefs[Keys.FAST_THINKING] ?: true,
             voiceEnabled = prefs[Keys.VOICE_ENABLED] ?: true,
+            voiceName = prefs[Keys.VOICE_NAME] ?: "",
             walkthroughMode = prefs[Keys.WALKTHROUGH_MODE] ?: false,
             alwaysShowBubble = prefs[Keys.ALWAYS_SHOW_BUBBLE] ?: false,
             shizukuEnabled = prefs[Keys.SHIZUKU_ENABLED] ?: true,
@@ -83,8 +89,16 @@ class PipPreferences(private val context: Context) {
         context.dataStore.edit { it[Keys.MODEL_ID] = value.trim().ifEmpty { "gemini-4-hydrogen" } }
     }
 
+    suspend fun setFastThinking(fast: Boolean) {
+        context.dataStore.edit { it[Keys.FAST_THINKING] = fast }
+    }
+
     suspend fun setVoiceEnabled(enabled: Boolean) {
         context.dataStore.edit { it[Keys.VOICE_ENABLED] = enabled }
+    }
+
+    suspend fun setVoiceName(name: String) {
+        context.dataStore.edit { it[Keys.VOICE_NAME] = name }
     }
 
     suspend fun setWalkthroughMode(walkthrough: Boolean) {

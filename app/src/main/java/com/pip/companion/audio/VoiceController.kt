@@ -13,8 +13,87 @@ import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
+import android.speech.tts.Voice
 import java.util.Locale
 import java.util.UUID
+
+data class VoiceChoice(
+    val id: String,
+    val label: String,
+    val maleScore: Int
+)
+
+object VoiceCatalog {
+    private val knownMaleTokens = listOf(
+        "male", "-iom", "-tpd", "-iol", "-rjs", "-gbb", "-gbd", "-aub", "-aud",
+        "-m0", "-m1", "-m2", "_m0", "_m1", "sm0", "sm1", "guy", "matthew", "daniel"
+    )
+    private val knownFemaleTokens = listOf(
+        "female", "-sfg", "-iob", "-iog", "-tpf", "-tpc", "-gba", "-gbc",
+        "-fis", "-aua", "-auc", "-f0", "-f1", "_f0", "_f1", "sf0", "sf1"
+    )
+
+    fun scoreMaleVoice(voice: Voice): Int {
+        val name = voice.name.lowercase()
+        val features = voice.features?.joinToString(" ")?.lowercase().orEmpty()
+        var score = 0
+
+        if (features.contains("male") && !features.contains("female")) score += 120
+        if (features.contains("female")) score -= 120
+        if (knownMaleTokens.any { name.contains(it) } && !name.contains("female")) score += 100
+        if (knownFemaleTokens.any { name.contains(it) }) score -= 100
+
+        if (voice.locale.country.equals(Locale.getDefault().country, ignoreCase = true)) score += 25
+        if (!voice.isNetworkConnectionRequired) score += 20
+        if (voice.quality >= Voice.QUALITY_HIGH) score += 15
+        return score
+    }
+
+    fun pickBestMaleVoice(voices: Set<Voice>?): Voice? {
+        if (voices.isNullOrEmpty()) return null
+        val targetLang = Locale.getDefault().language.ifBlank { "en" }
+        val langVoices = voices.filter { it.locale.language.equals(targetLang, ignoreCase = true) }
+            .ifEmpty { voices.filter { it.locale.language.equals("en", ignoreCase = true) } }
+            .ifEmpty { voices.toList() }
+
+        return langVoices.maxByOrNull { scoreMaleVoice(it) }
+    }
+
+    fun listChoices(voices: Set<Voice>?): List<VoiceChoice> {
+        if (voices.isNullOrEmpty()) return emptyList()
+        val targetLang = Locale.getDefault().language.ifBlank { "en" }
+        return voices
+            .filter {
+                it.locale.language.equals(targetLang, ignoreCase = true) ||
+                    it.locale.language.equals("en", ignoreCase = true)
+            }
+            .map { v ->
+                val score = scoreMaleVoice(v)
+                VoiceChoice(
+                    id = v.name,
+                    label = formatLabel(v, score),
+                    maleScore = score
+                )
+            }
+            .sortedWith(compareByDescending<VoiceChoice> { it.maleScore }.thenBy { it.label })
+    }
+
+    private fun formatLabel(voice: Voice, maleScore: Int): String {
+        val country = voice.locale.country.ifBlank { voice.locale.language.uppercase() }
+        val shortCode = voice.name
+            .substringAfter("-x-", voice.name.substringAfterLast('-'))
+            .replace("-local", "")
+            .replace("-network", "")
+            .take(14)
+        val tag = when {
+            maleScore >= 80 -> "Male"
+            maleScore <= -80 -> "Female"
+            else -> "Voice"
+        }
+        val mode = if (voice.isNetworkConnectionRequired) "Net" else "Local"
+        return "$country · $shortCode ($tag, $mode)"
+    }
+}
 
 class VoiceController(private val context: Context) {
 
@@ -24,6 +103,7 @@ class VoiceController(private val context: Context) {
     private var speechRecognizer: SpeechRecognizer? = null
     private var tts: TextToSpeech? = null
     private var ttsReady = false
+    private var preferredVoiceName: String = ""
     private var focusRequest: AudioFocusRequest? = null
 
     init {
@@ -31,7 +111,37 @@ class VoiceController(private val context: Context) {
             ttsReady = (status == TextToSpeech.SUCCESS)
             if (ttsReady) {
                 tts?.language = Locale.getDefault()
-                tts?.setSpeechRate(1.06f)
+                tts?.setSpeechRate(1.05f)
+                applySelectedVoice()
+            }
+        }
+    }
+
+    fun setPreferredVoice(voiceName: String) {
+        preferredVoiceName = voiceName
+        if (ttsReady) {
+            mainHandler.post { applySelectedVoice() }
+        }
+    }
+
+    private fun applySelectedVoice() {
+        val engine = tts ?: return
+        val voices = try {
+            engine.voices
+        } catch (_: Throwable) {
+            null
+        } ?: return
+
+        val chosen = if (preferredVoiceName.isNotBlank()) {
+            voices.firstOrNull { it.name == preferredVoiceName } ?: VoiceCatalog.pickBestMaleVoice(voices)
+        } else {
+            VoiceCatalog.pickBestMaleVoice(voices)
+        }
+
+        if (chosen != null) {
+            try {
+                engine.voice = chosen
+            } catch (_: Throwable) {
             }
         }
     }
@@ -128,6 +238,8 @@ class VoiceController(private val context: Context) {
                 onDone()
                 return@post
             }
+            applySelectedVoice()
+
             val cleanText = text
                 .replace(Regex("[*_`#>]"), "")
                 .replace(Regex("\\s+"), " ")

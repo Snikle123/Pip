@@ -9,12 +9,15 @@ import android.graphics.drawable.GradientDrawable
 import android.os.Handler
 import android.os.Looper
 import android.text.InputType
+import android.text.TextUtils
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowInsets
 import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
@@ -34,7 +37,8 @@ class PipOverlayManager(
     private val onResetChat: () -> Unit,
     private val onGameOverride: (String) -> Unit,
     private val onPositionChanged: (bucket: String, x: Int, y: Int) -> Unit,
-    private val onReplayPointer: (Float, Float, String?) -> Unit
+    private val onReplayPointer: (Float, Float, String?) -> Unit,
+    private val onCardClosed: () -> Unit
 ) {
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -152,7 +156,7 @@ class PipOverlayManager(
 
     fun hideBubble() {
         mainHandler.post {
-            closeCard()
+            closeCard(notify = false)
             removePointer()
             mainHandler.removeCallbacks(dimRunnable)
             pulseAnimator?.cancel()
@@ -216,13 +220,15 @@ class PipOverlayManager(
             }
 
             wakeBubble()
-            val bounds = windowManager.currentWindowMetrics.bounds
-            val cardWidth = minOf((bounds.width() * 0.90f).toInt(), dp(430))
-            val cardMaxHeight = minOf((bounds.height() * 0.62f).toInt(), dp(500))
+            val metrics = windowManager.currentWindowMetrics
+            val bounds = metrics.bounds
+            val sysInsets = metrics.windowInsets.getInsets(WindowInsets.Type.statusBars())
+            val cardWidth = minOf((bounds.width() * 0.92f).toInt(), dp(440))
+            val defaultHeight = minOf((bounds.height() * 0.46f).toInt(), dp(420))
 
             val root = FrameLayout(context)
             val cardBg = GradientDrawable().apply {
-                setColor(Color.parseColor("#EE141B2D"))
+                setColor(Color.parseColor("#F2141B2D"))
                 cornerRadius = dp(20).toFloat()
                 setStroke(dp(1), Color.parseColor("#334155"))
             }
@@ -241,12 +247,18 @@ class PipOverlayManager(
 
             val title = TextView(context).apply {
                 setTextColor(Color.WHITE)
-                textSize = 15f
+                textSize = 14.5f
                 typeface = Typeface.DEFAULT_BOLD
+                isSingleLine = true
                 maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
                 setOnClickListener { toggleGameEditRow() }
             }
             titleTextView = title
+
+            val editTitleBtn = makeHeaderPill("✎").apply {
+                setOnClickListener { toggleGameEditRow() }
+            }
 
             val modePill = makeHeaderPill("").apply {
                 setOnClickListener { onToggleWalkthrough() }
@@ -263,17 +275,18 @@ class PipOverlayManager(
             }
 
             val closeBtn = makeHeaderPill("✕").apply {
-                setOnClickListener { closeCard() }
+                setOnClickListener { closeCard(notify = true) }
             }
 
             headerRow.addView(title, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            headerRow.addView(editTitleBtn)
             headerRow.addView(modePill)
             headerRow.addView(voiceBtn)
             headerRow.addView(resetBtn)
             headerRow.addView(closeBtn)
             column.addView(headerRow)
 
-            // Inline manual game title override row (hidden by default)
+            // Inline manual game title override row
             val editRow = LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
@@ -304,12 +317,12 @@ class PipOverlayManager(
             gameEditInput = editInput
             column.addView(editRow)
 
-            // Live status banner (Listening / Thinking / Speaking)
+            // Live status banner
             val statusView = TextView(context).apply {
                 setTextColor(Color.parseColor("#38BDF8"))
                 textSize = 12f
                 visibility = View.GONE
-                setPadding(0, dp(6), 0, dp(4))
+                setPadding(0, dp(6), 0, dp(2))
             }
             statusBannerView = statusView
             column.addView(statusView)
@@ -317,7 +330,7 @@ class PipOverlayManager(
             // Messages Scroll Area
             val msgContainer = LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL
-                setPadding(0, dp(8), 0, dp(8))
+                setPadding(0, dp(6), 0, dp(6))
             }
             messagesContainer = msgContainer
 
@@ -372,18 +385,46 @@ class PipOverlayManager(
             inputRow.addView(sendBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(40)))
             column.addView(inputRow)
 
-            root.addView(column, FrameLayout.LayoutParams(cardWidth, cardMaxHeight))
+            root.addView(
+                column,
+                FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+            )
 
             val params = WindowManager.LayoutParams(
                 cardWidth,
-                cardMaxHeight,
+                defaultHeight,
                 WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
                 WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH or
-                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
                 PixelFormat.TRANSLUCENT
             ).apply {
-                gravity = Gravity.CENTER
+                gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                y = sysInsets.top + dp(12)
                 softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+            }
+
+            // Live IME inset tracking so the keyboard NEVER covers the text input box
+            root.setOnApplyWindowInsetsListener { _, insets ->
+                val imeBottom = insets.getInsets(WindowInsets.Type.ime()).bottom
+                val statusTop = insets.getInsets(WindowInsets.Type.statusBars()).top
+                val navBottom = insets.getInsets(WindowInsets.Type.navigationBars()).bottom
+                val curBounds = windowManager.currentWindowMetrics.bounds
+                val topOffset = if (imeBottom > 0) dp(6) else (statusTop + dp(12))
+                val bottomReserve = maxOf(imeBottom, navBottom)
+                val maxWanted = minOf((curBounds.height() * 0.52f).toInt(), dp(450))
+                val available = (curBounds.height() - topOffset - bottomReserve - dp(12)).coerceAtLeast(dp(180))
+                val targetHeight = minOf(maxWanted, available)
+
+                if (params.height != targetHeight || params.y != topOffset) {
+                    params.height = targetHeight
+                    params.y = topOffset
+                    try {
+                        windowManager.updateViewLayout(root, params)
+                        messagesScroll?.post { messagesScroll?.fullScroll(View.FOCUS_DOWN) }
+                    } catch (_: Throwable) {
+                    }
+                }
+                insets
             }
 
             try {
@@ -398,11 +439,17 @@ class PipOverlayManager(
         }
     }
 
-    fun closeCard() {
+    fun closeCard(notify: Boolean = true) {
         mainHandler.post {
-            cardView?.let {
+            val wasOpen = isCardShown
+            cardView?.let { view ->
                 try {
-                    windowManager.removeView(it)
+                    val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
+                    imm.hideSoftInputFromWindow(view.windowToken, 0)
+                } catch (_: Throwable) {
+                }
+                try {
+                    windowManager.removeView(view)
                 } catch (_: Throwable) {
                 }
             }
@@ -410,6 +457,7 @@ class PipOverlayManager(
             cardParams = null
             isCardShown = false
             scheduleAutoDim()
+            if (notify && wasOpen) onCardClosed()
         }
     }
 
@@ -449,7 +497,7 @@ class PipOverlayManager(
             if (messages.isEmpty()) {
                 val gameLabel = currentGameTitle ?: "your game"
                 val intro = TextView(context).apply {
-                    text = "Ask Pip about $gameLabel: tips, puzzles, where to go next, or how to beat a boss.\n\nTap 🎤 to ask out loud, or tap the title above to change the game name."
+                    text = "Ask Pip about $gameLabel: tips, puzzles, where to go next, or how to beat a boss.\n\nTap 🎤 to ask out loud, or tap ✎ above to set the game name."
                     setTextColor(Color.parseColor("#CBD5E1"))
                     textSize = 13.5f
                     setPadding(dp(4), dp(4), dp(4), dp(4))
@@ -554,7 +602,7 @@ class PipOverlayManager(
 
     private fun refreshCardHeader() {
         val title = currentGameTitle?.takeIf { it.isNotBlank() } ?: "Pip"
-        titleTextView?.text = "● $title ✎"
+        titleTextView?.text = "● $title"
         modePillView?.text = if (currentWalkthroughMode) "Guide" else "Hint"
         voiceToggleView?.text = if (currentVoiceEnabled) "🔊" else "🔇"
     }
@@ -571,12 +619,12 @@ class PipOverlayManager(
             typeface = Typeface.DEFAULT_BOLD
             background = bg
             gravity = Gravity.CENTER
-            setPadding(dp(8), dp(4), dp(8), dp(4))
+            setPadding(dp(7), dp(4), dp(7), dp(4))
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply {
-                marginStart = dp(5)
+                marginStart = dp(4)
             }
         }
     }
@@ -636,9 +684,8 @@ class PipOverlayManager(
                 }
                 MotionEvent.ACTION_UP -> {
                     if (!moved) {
-                        if (isCardShown) closeCard() else onBubbleTapCallback?.invoke()
+                        if (isCardShown) closeCard(notify = true) else onBubbleTapCallback?.invoke()
                     } else {
-                        // Snap to nearest horizontal screen edge
                         val bounds = windowManager.currentWindowMetrics.bounds
                         val maxX = (bounds.width() - params.width).coerceAtLeast(0)
                         params.x = if (params.x + params.width / 2 < bounds.width() / 2) dp(8) else (maxX - dp(8)).coerceAtLeast(0)

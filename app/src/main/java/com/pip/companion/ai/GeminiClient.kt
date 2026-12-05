@@ -18,9 +18,9 @@ import java.util.concurrent.TimeUnit
 class GeminiClient {
 
     private val httpClient = OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(35, TimeUnit.SECONDS)
-        .writeTimeout(20, TimeUnit.SECONDS)
+        .connectTimeout(20, TimeUnit.SECONDS)
+        .readTimeout(60, TimeUnit.SECONDS)
+        .writeTimeout(30, TimeUnit.SECONDS)
         .build()
 
     suspend fun ask(
@@ -32,7 +32,8 @@ class GeminiClient {
         currentGame: String?,
         romHint: String?,
         windowHint: String?,
-        walkthroughMode: Boolean
+        walkthroughMode: Boolean,
+        fastThinking: Boolean = true
     ): Result<GeminiResult> = withContext(Dispatchers.IO) {
         if (apiKey.isBlank()) {
             return@withContext Result.failure(IllegalStateException("Add your Gemini API key in the Pip app first."))
@@ -47,8 +48,6 @@ class GeminiClient {
             )
 
             val contents = JSONArray()
-
-            // Include recent text-only history so follow-ups stay fast and context-aware
             history.takeLast(10).forEach { msg ->
                 val turn = JSONObject().apply {
                     put("role", if (msg.isUser) "user" else "model")
@@ -57,7 +56,6 @@ class GeminiClient {
                 contents.put(turn)
             }
 
-            // Current turn with fresh downscaled screenshot
             val currentParts = JSONArray()
             currentParts.put(JSONObject().put("text", userPrompt))
 
@@ -79,69 +77,110 @@ class GeminiClient {
                     .put("parts", currentParts)
             )
 
-            val payload = JSONObject().apply {
-                put(
-                    "system_instruction",
-                    JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemInstruction)))
-                )
-                put("contents", contents)
-                put(
-                    "generationConfig",
-                    JSONObject()
-                        .put("temperature", 0.4)
-                        .put("maxOutputTokens", 650)
-                )
-            }
-
             val cleanModel = modelId.trim().removePrefix("models/")
-            val url = "https://generativelanguage.googleapis.com/v1beta/models/$cleanModel:generateContent"
+            val useThinkingConfig = fastThinking && supportsThinkingLevel(cleanModel)
 
-            val request = Request.Builder()
-                .url(url)
-                .addHeader("Content-Type", "application/json")
-                .addHeader("x-goog-api-key", apiKey.trim())
-                .post(payload.toString().toRequestBody("application/json".toMediaType()))
-                .build()
+            val firstAttempt = executeRequest(
+                apiKey = apiKey,
+                cleanModel = cleanModel,
+                systemInstruction = systemInstruction,
+                contents = contents,
+                includeLowThinking = useThinkingConfig
+            )
 
-            httpClient.newCall(request).execute().use { response ->
-                val bodyString = response.body?.string().orEmpty()
-                if (!response.isSuccessful) {
-                    val apiMsg = try {
-                        JSONObject(bodyString).optJSONObject("error")?.optString("message")
-                    } catch (_: Throwable) {
-                        null
-                    }
-                    return@withContext Result.failure(
-                        RuntimeException("Gemini error (${response.code}): ${apiMsg ?: bodyString.take(160)}")
+            // Fallback cleanly if a custom/older model rejects thinkingConfig
+            if (firstAttempt.isFailure && useThinkingConfig) {
+                val msg = firstAttempt.exceptionOrNull()?.message.orEmpty()
+                if (msg.contains("400") && msg.contains("thinking", ignoreCase = true)) {
+                    return@withContext executeRequest(
+                        apiKey = apiKey,
+                        cleanModel = cleanModel,
+                        systemInstruction = systemInstruction,
+                        contents = contents,
+                        includeLowThinking = false
                     )
                 }
-
-                val json = JSONObject(bodyString)
-                val candidates = json.optJSONArray("candidates")
-                val parts = candidates?.optJSONObject(0)
-                    ?.optJSONObject("content")
-                    ?.optJSONArray("parts")
-
-                val rawBuilder = StringBuilder()
-                if (parts != null) {
-                    for (i in 0 until parts.length()) {
-                        val part = parts.optJSONObject(i) ?: continue
-                        if (part.optBoolean("thought", false)) continue
-                        val text = part.optString("text", "")
-                        if (text.isNotEmpty()) rawBuilder.append(text)
-                    }
-                }
-
-                val rawText = rawBuilder.toString().trim()
-                if (rawText.isEmpty()) {
-                    return@withContext Result.failure(RuntimeException("Pip received an empty response."))
-                }
-
-                Result.success(parseStructuredTags(rawText))
             }
+
+            firstAttempt
         } catch (t: Throwable) {
             Result.failure(t)
         }
+    }
+
+    private fun executeRequest(
+        apiKey: String,
+        cleanModel: String,
+        systemInstruction: String,
+        contents: JSONArray,
+        includeLowThinking: Boolean
+    ): Result<GeminiResult> {
+        val genConfig = JSONObject().apply {
+            put("temperature", 0.4)
+            put("maxOutputTokens", 2048)
+            if (includeLowThinking) {
+                put("thinkingConfig", JSONObject().put("thinkingLevel", "LOW"))
+            }
+        }
+
+        val payload = JSONObject().apply {
+            put(
+                "system_instruction",
+                JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemInstruction)))
+            )
+            put("contents", contents)
+            put("generationConfig", genConfig)
+        }
+
+        val url = "https://generativelanguage.googleapis.com/v1beta/models/$cleanModel:generateContent"
+        val request = Request.Builder()
+            .url(url)
+            .addHeader("Content-Type", "application/json")
+            .addHeader("x-goog-api-key", apiKey.trim())
+            .post(payload.toString().toRequestBody("application/json".toMediaType()))
+            .build()
+
+        httpClient.newCall(request).execute().use { response ->
+            val bodyString = response.body?.string().orEmpty()
+            if (!response.isSuccessful) {
+                val apiMsg = try {
+                    JSONObject(bodyString).optJSONObject("error")?.optString("message")
+                } catch (_: Throwable) {
+                    null
+                }
+                return Result.failure(
+                    RuntimeException("Gemini error (${response.code}): ${apiMsg ?: bodyString.take(180)}")
+                )
+            }
+
+            val json = JSONObject(bodyString)
+            val candidates = json.optJSONArray("candidates")
+            val parts = candidates?.optJSONObject(0)
+                ?.optJSONObject("content")
+                ?.optJSONArray("parts")
+
+            val rawBuilder = StringBuilder()
+            if (parts != null) {
+                for (i in 0 until parts.length()) {
+                    val part = parts.optJSONObject(i) ?: continue
+                    if (part.optBoolean("thought", false)) continue
+                    val text = part.optString("text", "")
+                    if (text.isNotEmpty()) rawBuilder.append(text)
+                }
+            }
+
+            val rawText = rawBuilder.toString().trim()
+            if (rawText.isEmpty()) {
+                return Result.failure(RuntimeException("Pip received an empty response."))
+            }
+
+            return Result.success(parseStructuredTags(rawText))
+        }
+    }
+
+    private fun supportsThinkingLevel(modelId: String): Boolean {
+        val m = modelId.lowercase()
+        return (m.contains("gemini-4") || m.contains("gemini-3")) && !m.contains("lite")
     }
 
     private fun buildSystemPrompt(
@@ -214,7 +253,7 @@ class GeminiClient {
     }
 
     private fun bitmapToCompressedBase64(bitmap: Bitmap): String {
-        val maxDim = 1024
+        val maxDim = 768
         val w = bitmap.width
         val h = bitmap.height
         val scale = minOf(1f, maxDim.toFloat() / maxOf(w, h))
@@ -230,7 +269,7 @@ class GeminiClient {
         }
 
         val out = ByteArrayOutputStream()
-        scaled.compress(Bitmap.CompressFormat.JPEG, 82, out)
+        scaled.compress(Bitmap.CompressFormat.JPEG, 78, out)
         if (scaled !== bitmap) scaled.recycle()
         return Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
     }

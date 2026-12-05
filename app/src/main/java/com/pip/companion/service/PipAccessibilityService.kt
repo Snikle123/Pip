@@ -1,14 +1,15 @@
 package com.pip.companion.service
 
 import android.accessibilityservice.AccessibilityService
+import android.content.ComponentName
 import android.content.res.Configuration
 import android.graphics.Bitmap
-import android.os.Handler
-import android.os.Looper
+import android.service.quicksettings.TileService
 import android.view.Display
 import android.view.KeyEvent
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityWindowInfo
 import com.pip.companion.ai.GeminiClient
 import com.pip.companion.audio.VoiceController
 import com.pip.companion.data.PipPreferences
@@ -21,6 +22,7 @@ import com.pip.companion.shizuku.ShizukuManager
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
@@ -29,7 +31,6 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
 class PipAccessibilityService : AccessibilityService() {
@@ -38,13 +39,31 @@ class PipAccessibilityService : AccessibilityService() {
         private val _isRunning = MutableStateFlow(false)
         val isRunning: StateFlow<Boolean> = _isRunning.asStateFlow()
 
+        private val _isManualOverlayEnabled = MutableStateFlow(false)
+        val isManualOverlayEnabled: StateFlow<Boolean> = _isManualOverlayEnabled.asStateFlow()
+
         @Volatile
         var activeInstance: PipAccessibilityService? = null
             private set
+
+        private val IGNORED_PACKAGES = setOf(
+            "com.android.systemui",
+            "android",
+            "com.google.android.googlequicksearchbox",
+            "com.google.android.tts",
+            "com.google.android.as",
+            "com.google.android.inputmethod.latin",
+            "com.samsung.android.honeyboard",
+            "com.samsung.android.game.gametools",
+            "com.samsung.android.game.gos",
+            "com.samsung.android.app.smartcapture",
+            "com.samsung.android.app.cocktailbarservice",
+            "com.android.permissioncontroller",
+            "com.google.android.permissioncontroller"
+        )
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
-    private val mainHandler = Handler(Looper.getMainLooper())
 
     private lateinit var prefs: PipPreferences
     private lateinit var overlay: PipOverlayManager
@@ -53,6 +72,7 @@ class PipAccessibilityService : AccessibilityService() {
     private val gemini = GeminiClient()
 
     private var settings = PipSettings()
+    private var hasLoadedInitialSettings = false
     private var currentForegroundPkg: String? = null
     private var currentWindowHint: String? = null
     private var activeSessionPkg: String? = null
@@ -63,11 +83,15 @@ class PipAccessibilityService : AccessibilityService() {
     private var lastHotkeyTriggerMs = 0L
     private var isListening = false
     private var isBusy = false
+    private var isSpeaking = false
+    private var isTestingFromApp = false
+    private var hideDebounceJob: Job? = null
 
     override fun onServiceConnected() {
         super.onServiceConnected()
         activeInstance = this
         _isRunning.value = true
+        notifyTileState()
 
         prefs = PipPreferences(applicationContext)
         voice = VoiceController(applicationContext)
@@ -83,7 +107,11 @@ class PipAccessibilityService : AccessibilityService() {
                 scope.launch {
                     val next = !settings.voiceEnabled
                     prefs.setVoiceEnabled(next)
-                    if (!next) voice.stopSpeaking()
+                    if (!next) {
+                        voice.stopSpeaking()
+                        isSpeaking = false
+                        overlay.updateState(BubbleState.IDLE, null)
+                    }
                 }
             },
             onToggleWalkthrough = {
@@ -99,8 +127,12 @@ class PipAccessibilityService : AccessibilityService() {
                 scope.launch { prefs.saveBubblePosition(bucket, x, y) }
             },
             onReplayPointer = { x, y, label ->
-                overlay.closeCard()
+                overlay.closeCard(notify = false)
                 overlay.showPointer(x, y, label)
+            },
+            onCardClosed = {
+                isTestingFromApp = false
+                evaluateBubbleVisibility(immediate = false)
             }
         )
         overlay.onBubbleTapCallback = {
@@ -109,42 +141,51 @@ class PipAccessibilityService : AccessibilityService() {
 
         scope.launch {
             prefs.settingsFlow.collect { updated ->
+                val prev = settings
                 settings = updated
+
+                voice.setPreferredVoice(updated.voiceName)
                 overlay.updateMeta(detectedGameTitle, updated.voiceEnabled, updated.walkthroughMode)
-                evaluateBubbleVisibility()
+
+                val visibilityChanged = !hasLoadedInitialSettings ||
+                    prev.alwaysShowBubble != updated.alwaysShowBubble ||
+                    prev.watchedPackages != updated.watchedPackages
+
+                hasLoadedInitialSettings = true
+                if (visibilityChanged) {
+                    evaluateBubbleVisibility(immediate = false)
+                }
             }
         }
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event?.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return
-        val pkg = event.packageName?.toString() ?: return
+        val eventPkg = event.packageName?.toString() ?: return
+        if (isIgnoredPackage(eventPkg)) return
 
-        // Ignore Pip itself, system UI, and soft keyboards
-        if (pkg == packageName ||
-            pkg == "com.android.systemui" ||
-            pkg.contains("inputmethod") ||
-            pkg.contains("honeyboard") ||
-            pkg.contains("gboard")
-        ) return
+        val resolvedPkg = resolveActiveAppPackage(eventPkg) ?: return
+        if (isIgnoredPackage(resolvedPkg)) return
 
         val titleHint = event.text
             ?.joinToString(" ") { it.toString() }
             ?.trim()
             ?.takeIf { it.isNotBlank() && it.length < 80 }
 
-        currentForegroundPkg = pkg
-        if (titleHint != null) currentWindowHint = titleHint
+        currentForegroundPkg = resolvedPkg
+        if (resolvedPkg in settings.watchedPackages && titleHint != null) {
+            currentWindowHint = titleHint
+        }
 
-        // Auto-reset session when switching to a different watched emulator/game
-        if (pkg in settings.watchedPackages && activeSessionPkg != null && activeSessionPkg != pkg) {
+        if (resolvedPkg in settings.watchedPackages && activeSessionPkg != null && activeSessionPkg != resolvedPkg) {
             resetSession(clearGame = true)
         }
-        if (pkg in settings.watchedPackages) {
-            activeSessionPkg = pkg
+        if (resolvedPkg in settings.watchedPackages) {
+            activeSessionPkg = resolvedPkg
+            isTestingFromApp = false
         }
 
-        evaluateBubbleVisibility()
+        evaluateBubbleVisibility(immediate = false)
     }
 
     override fun onKeyEvent(event: KeyEvent?): Boolean {
@@ -182,11 +223,15 @@ class PipAccessibilityService : AccessibilityService() {
 
     override fun onInterrupt() {
         voice.stopSpeaking()
+        isSpeaking = false
     }
 
     override fun onDestroy() {
         activeInstance = null
         _isRunning.value = false
+        _isManualOverlayEnabled.value = false
+        notifyTileState()
+        hideDebounceJob?.cancel()
         overlay.hideBubble()
         voice.release()
         shizuku.unbind()
@@ -195,6 +240,8 @@ class PipAccessibilityService : AccessibilityService() {
     }
 
     fun openPipOverlayNow() {
+        isTestingFromApp = true
+        hideDebounceJob?.cancel()
         scope.launch {
             val bucket = overlay.currentOrientationBucket()
             val saved = prefs.getBubblePositionFlow(bucket).first()
@@ -203,21 +250,113 @@ class PipAccessibilityService : AccessibilityService() {
         }
     }
 
-    private fun evaluateBubbleVisibility() {
-        val pkg = currentForegroundPkg
-        val shouldShow = settings.alwaysShowBubble || (pkg != null && pkg in settings.watchedPackages)
-        if (shouldShow) {
+    fun toggleManualOverlay() {
+        val next = !_isManualOverlayEnabled.value
+        _isManualOverlayEnabled.value = next
+        notifyTileState()
+        if (next) {
+            hideDebounceJob?.cancel()
             scope.launch {
                 val bucket = overlay.currentOrientationBucket()
                 val saved = prefs.getBubblePositionFlow(bucket).first()
                 overlay.showBubble(saved)
             }
         } else {
+            isTestingFromApp = false
+            evaluateBubbleVisibility(immediate = true)
+        }
+    }
+
+    private fun notifyTileState() {
+        try {
+            TileService.requestListeningState(
+                applicationContext,
+                ComponentName(applicationContext, PipTileService::class.java)
+            )
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun isIgnoredPackage(pkg: String): Boolean {
+        val lower = pkg.lowercase()
+        return pkg == packageName ||
+            pkg in IGNORED_PACKAGES ||
+            lower.contains("inputmethod") ||
+            lower.contains("keyboard") ||
+            lower.contains("speech") ||
+            lower.contains("voiceinteraction")
+    }
+
+    private fun resolveActiveAppPackage(fallbackPkg: String): String? {
+        try {
+            val appWindows = windows?.filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
+            val focused = appWindows?.firstOrNull { it.isFocused } ?: appWindows?.firstOrNull { it.isActive }
+            val winPkg = focused?.root?.packageName?.toString()
+            if (!winPkg.isNullOrBlank() && !isIgnoredPackage(winPkg)) {
+                return winPkg
+            }
+        } catch (_: Throwable) {
+        }
+
+        val rootPkg = try {
+            rootInActiveWindow?.packageName?.toString()
+        } catch (_: Throwable) {
+            null
+        }
+        if (!rootPkg.isNullOrBlank() && !isIgnoredPackage(rootPkg)) {
+            return rootPkg
+        }
+
+        return fallbackPkg
+    }
+
+    private fun evaluateBubbleVisibility(immediate: Boolean) {
+        val pkg = currentForegroundPkg
+        val shouldShow = settings.alwaysShowBubble ||
+            _isManualOverlayEnabled.value ||
+            isTestingFromApp ||
+            (pkg != null && pkg in settings.watchedPackages)
+
+        if (shouldShow) {
+            hideDebounceJob?.cancel()
+            scope.launch {
+                val bucket = overlay.currentOrientationBucket()
+                val saved = prefs.getBubblePositionFlow(bucket).first()
+                overlay.showBubble(saved)
+            }
+            return
+        }
+
+        // Never hide Pip mid-interaction
+        if (overlay.isCardOpen() || isListening || isBusy || isSpeaking) {
+            hideDebounceJob?.cancel()
+            return
+        }
+
+        hideDebounceJob?.cancel()
+        if (immediate) {
             overlay.hideBubble()
+        } else {
+            hideDebounceJob = scope.launch {
+                delay(650L)
+                val latestPkg = currentForegroundPkg
+                val stillShouldHide = !settings.alwaysShowBubble &&
+                    !_isManualOverlayEnabled.value &&
+                    !isTestingFromApp &&
+                    !overlay.isCardOpen() &&
+                    !isListening &&
+                    !isBusy &&
+                    !isSpeaking &&
+                    (latestPkg == null || latestPkg !in settings.watchedPackages)
+                if (stillShouldHide) {
+                    overlay.hideBubble()
+                }
+            }
         }
     }
 
     private fun triggerHotkeyVoiceSession() {
+        hideDebounceJob?.cancel()
         scope.launch {
             val bucket = overlay.currentOrientationBucket()
             val saved = prefs.getBubblePositionFlow(bucket).first()
@@ -240,6 +379,7 @@ class PipAccessibilityService : AccessibilityService() {
     }
 
     private fun startVoiceInput() {
+        hideDebounceJob?.cancel()
         isListening = true
         overlay.updateState(BubbleState.LISTENING, "Listening... speak your question")
         voice.startListening(
@@ -259,7 +399,9 @@ class PipAccessibilityService : AccessibilityService() {
 
     private fun handleUserQuestion(prompt: String) {
         if (isBusy) return
+        hideDebounceJob?.cancel()
         isBusy = true
+        isSpeaking = false
         voice.stopSpeaking()
 
         chatHistory.add(ChatMessage(isUser = true, text = prompt))
@@ -268,9 +410,8 @@ class PipAccessibilityService : AccessibilityService() {
 
         scope.launch {
             try {
-                // Temporarily hide Pip overlays so the game screen is 100% unobstructed
                 overlay.setOverlaysVisibleForCapture(false)
-                delay(150L)
+                delay(140L)
                 val screenshot = captureScreenBitmap()
                 overlay.setOverlaysVisibleForCapture(true)
 
@@ -289,7 +430,8 @@ class PipAccessibilityService : AccessibilityService() {
                     currentGame = detectedGameTitle,
                     romHint = romHint,
                     windowHint = currentWindowHint,
-                    walkthroughMode = settings.walkthroughMode
+                    walkthroughMode = settings.walkthroughMode,
+                    fastThinking = settings.fastThinking
                 )
 
                 screenshot?.recycle()
@@ -317,10 +459,14 @@ class PipAccessibilityService : AccessibilityService() {
                         }
 
                         if (settings.voiceEnabled) {
+                            isSpeaking = true
                             voice.speak(
                                 text = reply.replyText,
                                 onStart = { overlay.updateState(BubbleState.SPEAKING, "Speaking...") },
-                                onDone = { overlay.updateState(BubbleState.IDLE, null) }
+                                onDone = {
+                                    isSpeaking = false
+                                    overlay.updateState(BubbleState.IDLE, null)
+                                }
                             )
                         } else {
                             overlay.updateState(BubbleState.IDLE, null)
@@ -376,6 +522,7 @@ class PipAccessibilityService : AccessibilityService() {
 
     private fun resetSession(clearGame: Boolean) {
         voice.stopSpeaking()
+        isSpeaking = false
         chatHistory.clear()
         if (clearGame) detectedGameTitle = null
         overlay.updateMeta(detectedGameTitle, settings.voiceEnabled, settings.walkthroughMode)

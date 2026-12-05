@@ -1,11 +1,15 @@
 package com.pip.companion
 
 import android.Manifest
+import android.annotation.SuppressLint
+import android.content.Context
 import android.content.Intent
-import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Bundle
+import android.os.PowerManager
 import android.provider.Settings
+import android.speech.tts.TextToSpeech
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -35,7 +39,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Gamepad
-import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.RecordVoiceOver
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.TouchApp
@@ -80,6 +84,11 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.LifecycleOwner
+import com.pip.companion.audio.VoiceCatalog
+import com.pip.companion.audio.VoiceChoice
 import com.pip.companion.data.DEFAULT_EMULATOR_PACKAGES
 import com.pip.companion.data.PipPreferences
 import com.pip.companion.data.PipSettings
@@ -91,12 +100,19 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import rikka.shizuku.Shizuku
+import java.util.Locale
 
 data class InstalledAppItem(
     val label: String,
     val packageName: String,
     val isKnownEmulator: Boolean
 )
+
+private enum class AppListFilter(val label: String) {
+    ALL("All"),
+    EMULATORS("Emulators"),
+    CHECKED("Checked")
+}
 
 class MainActivity : ComponentActivity() {
 
@@ -126,6 +142,7 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+@SuppressLint("BatteryLife")
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun PipDashboardScreen(
@@ -137,10 +154,15 @@ private fun PipDashboardScreen(
     val settings by prefs.settingsFlow.collectAsState(initial = PipSettings())
     val accessibilityOn by PipAccessibilityService.isRunning.collectAsState()
 
+    val powerManager = remember { context.getSystemService(Context.POWER_SERVICE) as PowerManager }
+
     var micGranted by remember {
         mutableStateOf(
             ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
         )
+    }
+    var batteryUnrestricted by remember {
+        mutableStateOf(powerManager.isIgnoringBatteryOptimizations(context.packageName))
     }
     var shizukuAvailable by remember { mutableStateOf(shizuku.isShizukuAvailable()) }
     var shizukuGranted by remember { mutableStateOf(shizuku.hasPermission()) }
@@ -149,27 +171,83 @@ private fun PipDashboardScreen(
         micGranted = granted
     }
 
-    DisposableEffect(Unit) {
-        val listener = Shizuku.OnRequestPermissionResultListener { _, grantResult ->
+    // Refresh permissions automatically whenever returning from Android Settings
+    DisposableEffect(context) {
+        val lifecycleOwner = context as? LifecycleOwner
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                micGranted = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+                batteryUnrestricted = powerManager.isIgnoringBatteryOptimizations(context.packageName)
+                shizukuAvailable = shizuku.isShizukuAvailable()
+                shizukuGranted = shizuku.hasPermission()
+            }
+        }
+        lifecycleOwner?.lifecycle?.addObserver(observer)
+
+        val shizukuListener = Shizuku.OnRequestPermissionResultListener { _, grantResult ->
             shizukuGranted = (grantResult == PackageManager.PERMISSION_GRANTED)
             shizukuAvailable = shizuku.isShizukuAvailable()
         }
         try {
-            Shizuku.addRequestPermissionResultListener(listener)
+            Shizuku.addRequestPermissionResultListener(shizukuListener)
         } catch (_: Throwable) {
         }
+
         onDispose {
+            lifecycleOwner?.lifecycle?.removeObserver(observer)
             try {
-                Shizuku.removeRequestPermissionResultListener(listener)
+                Shizuku.removeRequestPermissionResultListener(shizukuListener)
             } catch (_: Throwable) {
             }
         }
+    }
+
+    // Local TTS instance for voice picker & preview
+    var voiceChoices by remember { mutableStateOf<List<VoiceChoice>>(emptyList()) }
+    var showVoiceList by remember { mutableStateOf(false) }
+    var previewTts by remember { mutableStateOf<TextToSpeech?>(null) }
+
+    DisposableEffect(Unit) {
+        var engine: TextToSpeech? = null
+        engine = TextToSpeech(context) { status ->
+            if (status == TextToSpeech.SUCCESS) {
+                engine?.language = Locale.getDefault()
+                voiceChoices = VoiceCatalog.listChoices(engine?.voices)
+                previewTts = engine
+            }
+        }
+        onDispose {
+            try {
+                engine?.stop()
+                engine?.shutdown()
+            } catch (_: Throwable) {
+            }
+            previewTts = null
+        }
+    }
+
+    fun previewVoice(voiceId: String) {
+        val tts = previewTts ?: return
+        val target = if (voiceId.isNotBlank()) {
+            tts.voices?.firstOrNull { it.name == voiceId }
+        } else {
+            VoiceCatalog.pickBestMaleVoice(tts.voices)
+        }
+        if (target != null) {
+            try {
+                tts.voice = target
+            } catch (_: Throwable) {
+            }
+        }
+        tts.setSpeechRate(1.05f)
+        tts.speak("Hey, I'm Pip. Ready when you need a hint!", TextToSpeech.QUEUE_FLUSH, null, "pip_preview")
     }
 
     var apiKeyDraft by remember(settings.apiKey) { mutableStateOf(settings.apiKey) }
     var showApiKey by remember { mutableStateOf(false) }
     var customModelDraft by remember(settings.modelId) { mutableStateOf(settings.modelId) }
     var appSearch by remember { mutableStateOf("") }
+    var appFilter by remember { mutableStateOf(AppListFilter.ALL) }
     var installedApps by remember { mutableStateOf<List<InstalledAppItem>>(emptyList()) }
 
     LaunchedEffect(Unit) {
@@ -177,8 +255,10 @@ private fun PipDashboardScreen(
             val pm = context.packageManager
             pm.getInstalledApplications(PackageManager.GET_META_DATA)
                 .filter { app ->
-                    val isSystem = (app.flags and ApplicationInfo.FLAG_SYSTEM) != 0
-                    !isSystem || app.packageName in DEFAULT_EMULATOR_PACKAGES
+                    app.packageName != context.packageName && (
+                        pm.getLaunchIntentForPackage(app.packageName) != null ||
+                            app.packageName in DEFAULT_EMULATOR_PACKAGES
+                    )
                 }
                 .map { app ->
                     InstalledAppItem(
@@ -191,15 +271,33 @@ private fun PipDashboardScreen(
         }
     }
 
-    val filteredApps = remember(installedApps, appSearch, settings.watchedPackages) {
+    val filteredApps = remember(installedApps, appSearch, appFilter, settings.watchedPackages) {
         val q = appSearch.trim().lowercase()
-        installedApps.filter {
-            q.isEmpty() || it.label.lowercase().contains(q) || it.packageName.lowercase().contains(q)
-        }.sortedWith(
-            compareByDescending<InstalledAppItem> { it.packageName in settings.watchedPackages }
-                .thenByDescending { it.isKnownEmulator }
-                .thenBy { it.label.lowercase() }
-        )
+        installedApps
+            .filter { app ->
+                val matchesFilter = when (appFilter) {
+                    AppListFilter.ALL -> true
+                    AppListFilter.EMULATORS -> app.isKnownEmulator
+                    AppListFilter.CHECKED -> app.packageName in settings.watchedPackages
+                }
+                val matchesQuery = q.isEmpty() ||
+                    app.label.lowercase().contains(q) ||
+                    app.packageName.lowercase().contains(q)
+                matchesFilter && matchesQuery
+            }
+            .sortedWith(
+                compareByDescending<InstalledAppItem> { it.packageName in settings.watchedPackages }
+                    .thenByDescending { it.isKnownEmulator }
+                    .thenBy { it.label.lowercase() }
+            )
+    }
+
+    val activeVoiceLabel = remember(settings.voiceName, voiceChoices) {
+        if (settings.voiceName.isBlank()) {
+            "Auto (Best Male Voice)"
+        } else {
+            voiceChoices.firstOrNull { it.id == settings.voiceName }?.label ?: settings.voiceName
+        }
     }
 
     LazyColumn(
@@ -229,7 +327,7 @@ private fun PipDashboardScreen(
                     }
                     Spacer(Modifier.width(12.dp))
                     Column {
-                        Text("Pip", color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold)
+                        Text("Pip v1.1", color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold)
                         Text("AI Gaming Overlay Companion", color = Color(0xFF94A3B8), fontSize = 13.sp)
                     }
                 }
@@ -246,7 +344,7 @@ private fun PipDashboardScreen(
             }
         }
 
-        // 1. Permissions & Service Status Card
+        // 1. Permissions & Engine
         item {
             SectionCard(title = "Permissions & Engine", icon = Icons.Rounded.Security) {
                 StatusActionRow(
@@ -265,6 +363,23 @@ private fun PipDashboardScreen(
                     ok = micGranted,
                     actionLabel = if (micGranted) "Granted" else "Allow",
                     onClick = { micLauncher.launch(Manifest.permission.RECORD_AUDIO) }
+                )
+                Spacer(Modifier.height(10.dp))
+                StatusActionRow(
+                    title = "Battery (Unrestricted)",
+                    subtitle = if (batteryUnrestricted) "Unrestricted — stays alive smoothly behind emulators" else "Prevents One UI from sleeping Pip mid-game",
+                    ok = batteryUnrestricted,
+                    actionLabel = if (batteryUnrestricted) "Allowed" else "Allow",
+                    onClick = {
+                        try {
+                            val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                                data = Uri.parse("package:${context.packageName}")
+                            }
+                            context.startActivity(intent)
+                        } catch (_: Throwable) {
+                            context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                        }
+                    }
                 )
                 Spacer(Modifier.height(10.dp))
                 StatusActionRow(
@@ -294,7 +409,7 @@ private fun PipDashboardScreen(
             }
         }
 
-        // 2. Gemini API & Model Picker Card
+        // 2. Gemini Brain
         item {
             SectionCard(title = "Gemini Brain", icon = Icons.Rounded.Bolt) {
                 OutlinedTextField(
@@ -356,10 +471,18 @@ private fun PipDashboardScreen(
                     colors = textFieldColors(),
                     modifier = Modifier.fillMaxWidth()
                 )
+
+                Spacer(Modifier.height(10.dp))
+                ToggleRow(
+                    title = "Fast Thinking Mode (Recommended)",
+                    subtitle = "Sets LOW thinking level to prevent timeouts and speed up replies",
+                    checked = settings.fastThinking,
+                    onCheckedChange = { scope.launch { prefs.setFastThinking(it) } }
+                )
             }
         }
 
-        // 3. Controls & Behavior Card
+        // 3. Voice, Hints & Controller Hotkey
         item {
             SectionCard(title = "Voice, Hints & Controller Hotkey", icon = Icons.Rounded.Gamepad) {
                 ToggleRow(
@@ -368,6 +491,68 @@ private fun PipDashboardScreen(
                     checked = settings.voiceEnabled,
                     onCheckedChange = { scope.launch { prefs.setVoiceEnabled(it) } }
                 )
+
+                // Voice Picker Row
+                Spacer(Modifier.height(6.dp))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(Color(0xFF0F172A))
+                        .clickable { showVoiceList = !showVoiceList }
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(Icons.Rounded.RecordVoiceOver, contentDescription = null, tint = Color(0xFF38BDF8), modifier = Modifier.size(20.dp))
+                    Spacer(Modifier.width(10.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Pip's Voice", color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 13.5f.sp)
+                        Text(activeVoiceLabel, color = Color(0xFF94A3B8), fontSize = 12.sp)
+                    }
+                    OutlinedButton(
+                        onClick = { previewVoice(settings.voiceName) },
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        Text("🔊 Test", fontSize = 12.sp)
+                    }
+                }
+
+                if (showVoiceList) {
+                    Spacer(Modifier.height(8.dp))
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        FilterChip(
+                            selected = settings.voiceName.isBlank(),
+                            onClick = {
+                                scope.launch { prefs.setVoiceName("") }
+                                previewVoice("")
+                            },
+                            label = { Text("Auto (Male)", fontSize = 12.sp) },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = Color(0xFF38BDF8),
+                                selectedLabelColor = Color(0xFF0F172A)
+                            )
+                        )
+                        voiceChoices.take(20).forEach { choice ->
+                            FilterChip(
+                                selected = settings.voiceName == choice.id,
+                                onClick = {
+                                    scope.launch { prefs.setVoiceName(choice.id) }
+                                    previewVoice(choice.id)
+                                },
+                                label = { Text(choice.label, fontSize = 11.5.sp) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = Color(0xFF38BDF8),
+                                    selectedLabelColor = Color(0xFF0F172A)
+                                )
+                            )
+                        }
+                    }
+                }
+
+                Spacer(Modifier.height(8.dp))
                 ToggleRow(
                     title = "Full Walkthrough Mode by Default",
                     subtitle = "Off = spoiler-free gentle hints • On = step-by-step guide",
@@ -382,7 +567,7 @@ private fun PipDashboardScreen(
                 )
                 ToggleRow(
                     title = "Always Show Floating Bubble",
-                    subtitle = "Keep Pip visible everywhere (otherwise only in watched apps)",
+                    subtitle = "Keep Pip visible everywhere (or use the Quick Settings tile)",
                     checked = settings.alwaysShowBubble,
                     onCheckedChange = { scope.launch { prefs.setAlwaysShowBubble(it) } }
                 )
@@ -421,16 +606,33 @@ private fun PipDashboardScreen(
                     colors = textFieldColors(),
                     modifier = Modifier.fillMaxWidth()
                 )
+                Spacer(Modifier.height(8.dp))
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    AppListFilter.entries.forEach { f ->
+                        FilterChip(
+                            selected = appFilter == f,
+                            onClick = { appFilter = f },
+                            label = { Text(f.label, fontSize = 12.sp) },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = Color(0xFF38BDF8),
+                                selectedLabelColor = Color(0xFF0F172A)
+                            )
+                        )
+                    }
+                }
                 Spacer(Modifier.height(6.dp))
                 Text(
-                    "${settings.watchedPackages.size} apps checked — Pip auto-appears when you launch them.",
+                    "${settings.watchedPackages.size} checked • Showing ${filteredApps.size} apps (A–Z).",
                     color = Color(0xFF94A3B8),
                     fontSize = 12.sp
                 )
             }
         }
 
-        items(filteredApps.take(60), key = { it.packageName }) { app ->
+        items(filteredApps, key = { it.packageName }) { app ->
             val checked = app.packageName in settings.watchedPackages
             Row(
                 modifier = Modifier
