@@ -21,6 +21,9 @@ data class PipSettings(
     val fastThinking: Boolean = true,
     val voiceEnabled: Boolean = true,
     val voiceName: String = "",
+    val duckGameVolume: Boolean = true,
+    val duckVolumePercent: Int = 20,
+    val autoPeekPointer: Boolean = true,
     val walkthroughMode: Boolean = false,
     val alwaysShowBubble: Boolean = false,
     val shizukuEnabled: Boolean = true,
@@ -59,6 +62,9 @@ class PipPreferences(private val context: Context) {
         val FAST_THINKING = booleanPreferencesKey("fast_thinking")
         val VOICE_ENABLED = booleanPreferencesKey("voice_enabled")
         val VOICE_NAME = stringPreferencesKey("voice_name")
+        val DUCK_GAME_VOLUME = booleanPreferencesKey("duck_game_volume")
+        val DUCK_VOLUME_PERCENT = intPreferencesKey("duck_volume_percent")
+        val AUTO_PEEK_POINTER = booleanPreferencesKey("auto_peek_pointer")
         val WALKTHROUGH_MODE = booleanPreferencesKey("walkthrough_mode")
         val ALWAYS_SHOW_BUBBLE = booleanPreferencesKey("always_show_bubble")
         val SHIZUKU_ENABLED = booleanPreferencesKey("shizuku_enabled")
@@ -73,6 +79,9 @@ class PipPreferences(private val context: Context) {
             fastThinking = prefs[Keys.FAST_THINKING] ?: true,
             voiceEnabled = prefs[Keys.VOICE_ENABLED] ?: true,
             voiceName = prefs[Keys.VOICE_NAME] ?: "",
+            duckGameVolume = prefs[Keys.DUCK_GAME_VOLUME] ?: true,
+            duckVolumePercent = (prefs[Keys.DUCK_VOLUME_PERCENT] ?: 20).coerceIn(0, 80),
+            autoPeekPointer = prefs[Keys.AUTO_PEEK_POINTER] ?: true,
             walkthroughMode = prefs[Keys.WALKTHROUGH_MODE] ?: false,
             alwaysShowBubble = prefs[Keys.ALWAYS_SHOW_BUBBLE] ?: false,
             shizukuEnabled = prefs[Keys.SHIZUKU_ENABLED] ?: true,
@@ -99,6 +108,18 @@ class PipPreferences(private val context: Context) {
 
     suspend fun setVoiceName(name: String) {
         context.dataStore.edit { it[Keys.VOICE_NAME] = name }
+    }
+
+    suspend fun setDuckGameVolume(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.DUCK_GAME_VOLUME] = enabled }
+    }
+
+    suspend fun setDuckVolumePercent(percent: Int) {
+        context.dataStore.edit { it[Keys.DUCK_VOLUME_PERCENT] = percent.coerceIn(0, 80) }
+    }
+
+    suspend fun setAutoPeekPointer(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.AUTO_PEEK_POINTER] = enabled }
     }
 
     suspend fun setWalkthroughMode(walkthrough: Boolean) {

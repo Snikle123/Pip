@@ -127,8 +127,7 @@ class PipAccessibilityService : AccessibilityService() {
                 scope.launch { prefs.saveBubblePosition(bucket, x, y) }
             },
             onReplayPointer = { x, y, label ->
-                overlay.closeCard(notify = false)
-                overlay.showPointer(x, y, label)
+                overlay.showPointer(x, y, label, autoPeekCard = true)
             },
             onCardClosed = {
                 isTestingFromApp = false
@@ -145,6 +144,7 @@ class PipAccessibilityService : AccessibilityService() {
                 settings = updated
 
                 voice.setPreferredVoice(updated.voiceName)
+                voice.setDuckingConfig(updated.duckGameVolume, updated.duckVolumePercent)
                 overlay.updateMeta(detectedGameTitle, updated.voiceEnabled, updated.walkthroughMode)
 
                 val visibilityChanged = !hasLoadedInitialSettings ||
@@ -327,7 +327,6 @@ class PipAccessibilityService : AccessibilityService() {
             return
         }
 
-        // Never hide Pip mid-interaction
         if (overlay.isCardOpen() || isListening || isBusy || isSpeaking) {
             hideDebounceJob?.cancel()
             return
@@ -402,7 +401,7 @@ class PipAccessibilityService : AccessibilityService() {
         hideDebounceJob?.cancel()
         isBusy = true
         isSpeaking = false
-        voice.stopSpeaking()
+        voice.stopSpeaking(restoreVolume = false)
 
         chatHistory.add(ChatMessage(isUser = true, text = prompt))
         overlay.renderMessages(chatHistory)
@@ -455,7 +454,12 @@ class PipAccessibilityService : AccessibilityService() {
                         overlay.renderMessages(chatHistory)
 
                         if (reply.pointerX != null && reply.pointerY != null) {
-                            overlay.showPointer(reply.pointerX, reply.pointerY, reply.pointerLabel)
+                            overlay.showPointer(
+                                x = reply.pointerX,
+                                y = reply.pointerY,
+                                label = reply.pointerLabel,
+                                autoPeekCard = settings.autoPeekPointer
+                            )
                         }
 
                         if (settings.voiceEnabled) {

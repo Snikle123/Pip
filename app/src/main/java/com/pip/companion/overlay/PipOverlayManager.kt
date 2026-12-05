@@ -73,6 +73,7 @@ class PipOverlayManager(
     private var micButton: TextView? = null
 
     private var pointerView: PointerOverlayView? = null
+    private var isPeekingForPointer = false
 
     private var currentState: BubbleState = BubbleState.IDLE
     private var currentGameTitle: String? = null
@@ -214,7 +215,9 @@ class PipOverlayManager(
     fun setOverlaysVisibleForCapture(visible: Boolean) {
         val vis = if (visible) View.VISIBLE else View.INVISIBLE
         bubbleView?.visibility = vis
-        cardView?.visibility = vis
+        if (!isPeekingForPointer) {
+            cardView?.visibility = vis
+        }
     }
 
     fun openCard(messages: List<ChatMessage>, gameTitle: String?, voiceEnabled: Boolean, walkthroughMode: Boolean) {
@@ -225,6 +228,10 @@ class PipOverlayManager(
             lastMessages = messages.toList()
 
             if (isCardShown) {
+                if (isPeekingForPointer) {
+                    removePointer()
+                }
+                cardView?.visibility = View.VISIBLE
                 refreshCardHeader()
                 renderMessages(lastMessages)
                 return@post
@@ -503,6 +510,7 @@ class PipOverlayManager(
     fun closeCard(notify: Boolean = true) {
         mainHandler.post {
             val wasOpen = isCardShown
+            isPeekingForPointer = false
             cardBorderAnimator?.cancel()
             cardBorderAnimator = null
             thinkingRowAnimator?.cancel()
@@ -629,7 +637,6 @@ class PipOverlayManager(
                 container.addView(wrapper)
             }
 
-            // Animated glowing thinking bubble in chat feed while awaiting Gemini
             if (currentState == BubbleState.THINKING) {
                 val thinkingBg = GradientDrawable().apply {
                     setColor(Color.parseColor("#1B2840"))
@@ -692,9 +699,14 @@ class PipOverlayManager(
         }
     }
 
-    fun showPointer(x: Float, y: Float, label: String?) {
+    fun showPointer(x: Float, y: Float, label: String?, autoPeekCard: Boolean = true) {
         mainHandler.post {
             removePointer()
+            if (autoPeekCard && isCardShown) {
+                isPeekingForPointer = true
+                cardView?.visibility = View.GONE
+            }
+
             val pv = PointerOverlayView(context, x, y, label) {
                 removePointer()
             }
@@ -711,6 +723,10 @@ class PipOverlayManager(
                 windowManager.addView(pv, params)
                 pointerView = pv
             } catch (_: Throwable) {
+                if (isPeekingForPointer) {
+                    isPeekingForPointer = false
+                    if (isCardShown) cardView?.visibility = View.VISIBLE
+                }
             }
         }
     }
@@ -724,6 +740,12 @@ class PipOverlayManager(
                 }
             }
             pointerView = null
+            if (isPeekingForPointer) {
+                isPeekingForPointer = false
+                if (isCardShown) {
+                    cardView?.visibility = View.VISIBLE
+                }
+            }
         }
     }
 
@@ -829,7 +851,13 @@ class PipOverlayManager(
                 }
                 MotionEvent.ACTION_UP -> {
                     if (!moved) {
-                        if (isCardShown) closeCard(notify = true) else onBubbleTapCallback?.invoke()
+                        if (isPeekingForPointer) {
+                            removePointer()
+                        } else if (isCardShown) {
+                            closeCard(notify = true)
+                        } else {
+                            onBubbleTapCallback?.invoke()
+                        }
                     } else {
                         val bounds = windowManager.currentWindowMetrics.bounds
                         val maxX = (bounds.width() - params.width).coerceAtLeast(0)

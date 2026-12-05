@@ -17,6 +17,7 @@ import android.speech.tts.UtteranceProgressListener
 import android.speech.tts.Voice
 import java.util.Locale
 import java.util.UUID
+import kotlin.math.roundToInt
 
 enum class VoiceGender {
     MALE,
@@ -80,7 +81,6 @@ object VoiceCatalog {
             .groupBy { normalizedKey(it) }
             .values
             .map { group ->
-                // Prefer offline/local variant over network duplicate
                 group.minWithOrNull(
                     compareBy<Voice> { it.isNetworkConnectionRequired }
                         .thenByDescending { it.quality }
@@ -146,6 +146,11 @@ class VoiceController(private val context: Context) {
     private var preferredVoiceName: String = ""
     private var focusRequest: AudioFocusRequest? = null
 
+    private var duckVolumeEnabled: Boolean = true
+    private var duckVolumePercent: Int = 20
+    private var savedMusicVolume: Int? = null
+    private var appliedDuckedVolume: Int? = null
+
     init {
         createTtsEngine()
     }
@@ -164,6 +169,12 @@ class VoiceController(private val context: Context) {
             if (ttsReady) {
                 tts?.language = Locale.US
                 tts?.setSpeechRate(1.05f)
+                // Route Pip's voice over the Accessibility stream so lowering STREAM_MUSIC doesn't mute Pip
+                val speechAttrs = AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_ASSISTANCE_ACCESSIBILITY)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build()
+                tts?.setAudioAttributes(speechAttrs)
                 applySelectedVoice()
             }
         }
@@ -180,6 +191,11 @@ class VoiceController(private val context: Context) {
         if (ttsReady) {
             mainHandler.post { applySelectedVoice() }
         }
+    }
+
+    fun setDuckingConfig(enabled: Boolean, targetPercent: Int) {
+        duckVolumeEnabled = enabled
+        duckVolumePercent = targetPercent.coerceIn(0, 80)
     }
 
     private fun applySelectedVoice() {
@@ -211,11 +227,11 @@ class VoiceController(private val context: Context) {
         onError: (String) -> Unit
     ) {
         mainHandler.post {
-            stopSpeaking()
-            requestDuckFocus()
+            stopSpeaking(restoreVolume = false)
+            engageAudioDucking()
 
             if (!SpeechRecognizer.isRecognitionAvailable(context)) {
-                abandonDuckFocus()
+                releaseAudioDucking()
                 onError("Voice recognition service is unavailable on this device.")
                 return@post
             }
@@ -231,7 +247,7 @@ class VoiceController(private val context: Context) {
                         override fun onEndOfSpeech() {}
 
                         override fun onError(error: Int) {
-                            abandonDuckFocus()
+                            releaseAudioDucking()
                             val msg = when (error) {
                                 SpeechRecognizer.ERROR_AUDIO -> "Mic audio error."
                                 SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Grant Microphone permission in Pip settings."
@@ -244,7 +260,7 @@ class VoiceController(private val context: Context) {
                         }
 
                         override fun onResults(results: Bundle?) {
-                            abandonDuckFocus()
+                            releaseAudioDucking()
                             val text = results
                                 ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                                 ?.firstOrNull()
@@ -275,7 +291,7 @@ class VoiceController(private val context: Context) {
                 }
                 speechRecognizer?.startListening(intent)
             } catch (t: Throwable) {
-                abandonDuckFocus()
+                releaseAudioDucking()
                 onError(t.message ?: "Unable to start microphone.")
             }
         }
@@ -287,7 +303,7 @@ class VoiceController(private val context: Context) {
                 speechRecognizer?.stopListening()
             } catch (_: Throwable) {
             }
-            abandonDuckFocus()
+            releaseAudioDucking()
         }
     }
 
@@ -309,7 +325,7 @@ class VoiceController(private val context: Context) {
                 return@post
             }
 
-            requestDuckFocus()
+            engageAudioDucking()
             val utteranceId = UUID.randomUUID().toString()
 
             tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
@@ -319,7 +335,7 @@ class VoiceController(private val context: Context) {
 
                 override fun onDone(id: String?) {
                     mainHandler.post {
-                        abandonDuckFocus()
+                        releaseAudioDucking()
                         onDone()
                     }
                 }
@@ -327,7 +343,7 @@ class VoiceController(private val context: Context) {
                 @Deprecated("Deprecated in Java")
                 override fun onError(id: String?) {
                     mainHandler.post {
-                        abandonDuckFocus()
+                        releaseAudioDucking()
                         onDone()
                     }
                 }
@@ -337,34 +353,77 @@ class VoiceController(private val context: Context) {
         }
     }
 
-    fun stopSpeaking() {
+    fun stopSpeaking(restoreVolume: Boolean = true) {
         mainHandler.post {
             try {
                 tts?.stop()
             } catch (_: Throwable) {
             }
-            abandonDuckFocus()
+            if (restoreVolume) {
+                releaseAudioDucking()
+            }
         }
     }
 
-    private fun requestDuckFocus() {
-        val attrs = AudioAttributes.Builder()
-            .setUsage(AudioAttributes.USAGE_ASSISTANT)
-            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-            .build()
+    private fun engageAudioDucking() {
+        // 1. Standard transient audio focus ducking for compliant apps
+        if (focusRequest == null) {
+            val attrs = AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_ASSISTANCE_ACCESSIBILITY)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                .build()
 
-        val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
-            .setAudioAttributes(attrs)
-            .setWillPauseWhenDucked(false)
-            .build()
+            val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+                .setAudioAttributes(attrs)
+                .setWillPauseWhenDucked(false)
+                .build()
 
-        focusRequest = req
-        audioManager.requestAudioFocus(req)
+            focusRequest = req
+            audioManager.requestAudioFocus(req)
+        }
+
+        // 2. Direct STREAM_MUSIC volume lowering for emulators (RetroArch/OpenSL/AAudio)
+        if (!duckVolumeEnabled) return
+        try {
+            val currentVol = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+            val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+            if (maxVol <= 0) return
+
+            if (savedMusicVolume == null) {
+                savedMusicVolume = currentVol
+            }
+
+            val baseline = savedMusicVolume ?: currentVol
+            val targetVol = ((maxVol * (duckVolumePercent / 100f)).roundToInt())
+                .coerceIn(0, maxVol)
+
+            if (baseline > targetVol) {
+                audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, targetVol, 0)
+                appliedDuckedVolume = targetVol
+            }
+        } catch (_: Throwable) {
+        }
     }
 
-    private fun abandonDuckFocus() {
+    private fun releaseAudioDucking() {
         focusRequest?.let { audioManager.abandonAudioFocusRequest(it) }
         focusRequest = null
+
+        val original = savedMusicVolume
+        val ducked = appliedDuckedVolume
+        savedMusicVolume = null
+        appliedDuckedVolume = null
+
+        if (original != null && ducked != null) {
+            try {
+                val nowVol = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+                // Only restore if user didn't manually change volume while Pip was talking
+                if (nowVol == ducked) {
+                    audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, original, 0)
+                }
+            } catch (_: Throwable) {
+            }
+        }
     }
 
     fun release() {
@@ -377,7 +436,7 @@ class VoiceController(private val context: Context) {
                 tts = null
             } catch (_: Throwable) {
             }
-            abandonDuckFocus()
+            releaseAudioDucking()
         }
     }
 }

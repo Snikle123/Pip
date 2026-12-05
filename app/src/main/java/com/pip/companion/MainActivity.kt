@@ -5,6 +5,7 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.AudioAttributes
 import android.net.Uri
 import android.os.Bundle
 import android.os.PowerManager
@@ -60,6 +61,8 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
@@ -102,6 +105,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import rikka.shizuku.Shizuku
 import java.util.Locale
+import kotlin.math.roundToInt
 
 data class InstalledAppItem(
     val label: String,
@@ -225,6 +229,11 @@ private fun PipDashboardScreen(
         val listener = TextToSpeech.OnInitListener { status ->
             if (status == TextToSpeech.SUCCESS) {
                 engine?.language = Locale.US
+                val speechAttrs = AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_ASSISTANCE_ACCESSIBILITY)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build()
+                engine?.setAudioAttributes(speechAttrs)
                 voiceChoices = VoiceCatalog.listChoices(engine?.voices)
                 previewTts = engine
             }
@@ -353,7 +362,7 @@ private fun PipDashboardScreen(
                     }
                     Spacer(Modifier.width(12.dp))
                     Column {
-                        Text("Pip v1.2", color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold)
+                        Text("Pip v1.3", color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold)
                         Text("AI Gaming Overlay Companion", color = Color(0xFF94A3B8), fontSize = 13.sp)
                     }
                 }
@@ -512,13 +521,48 @@ private fun PipDashboardScreen(
         item {
             SectionCard(title = "Voice, Hints & Controller Hotkey", icon = Icons.Rounded.Gamepad) {
                 ToggleRow(
-                    title = "Speak Replies Aloud (with Audio Ducking)",
-                    subtitle = "Lowers emulator audio while Pip listens or talks",
+                    title = "Speak Replies Aloud",
+                    subtitle = "Reads Pip's answers out loud while you play",
                     checked = settings.voiceEnabled,
                     onCheckedChange = { scope.launch { prefs.setVoiceEnabled(it) } }
                 )
 
-                Spacer(Modifier.height(6.dp))
+                ToggleRow(
+                    title = "Lower Game Volume While Listening / Speaking",
+                    subtitle = "Temporarily turns down emulator volume so Pip is easy to hear",
+                    checked = settings.duckGameVolume,
+                    onCheckedChange = { scope.launch { prefs.setDuckGameVolume(it) } }
+                )
+
+                if (settings.duckGameVolume) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 4.dp, end = 4.dp, bottom = 6.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text("Game Volume During Speech", color = Color(0xFF94A3B8), fontSize = 12.sp)
+                            Text("${settings.duckVolumePercent}%", color = Color(0xFF38BDF8), fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        }
+                        Slider(
+                            value = settings.duckVolumePercent.toFloat(),
+                            onValueChange = { value ->
+                                scope.launch { prefs.setDuckVolumePercent(value.roundToInt()) }
+                            },
+                            valueRange = 0f..70f,
+                            colors = SliderDefaults.colors(
+                                thumbColor = Color(0xFF38BDF8),
+                                activeTrackColor = Color(0xFF38BDF8),
+                                inactiveTrackColor = Color(0xFF334155)
+                            )
+                        )
+                    }
+                }
+
+                Spacer(Modifier.height(4.dp))
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -607,6 +651,12 @@ private fun PipDashboardScreen(
                 }
 
                 Spacer(Modifier.height(8.dp))
+                ToggleRow(
+                    title = "Auto-Minimize Card When Circling Screen",
+                    subtitle = "Briefly hides Pip's window so you clearly see the glowing ring",
+                    checked = settings.autoPeekPointer,
+                    onCheckedChange = { scope.launch { prefs.setAutoPeekPointer(it) } }
+                )
                 ToggleRow(
                     title = "Full Walkthrough Mode by Default",
                     subtitle = "Off = spoiler-free gentle hints • On = step-by-step guide",
