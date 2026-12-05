@@ -2,6 +2,7 @@ package com.pip.companion.audio
 
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
@@ -17,81 +18,120 @@ import android.speech.tts.Voice
 import java.util.Locale
 import java.util.UUID
 
+enum class VoiceGender {
+    MALE,
+    FEMALE,
+    OTHER
+}
+
 data class VoiceChoice(
     val id: String,
     val label: String,
-    val maleScore: Int
+    val gender: VoiceGender,
+    val score: Int
 )
 
 object VoiceCatalog {
+    const val AUTO_MALE = ""
+    const val AUTO_FEMALE = "__AUTO_FEMALE__"
+
     private val knownMaleTokens = listOf(
         "male", "-iom", "-tpd", "-iol", "-rjs", "-gbb", "-gbd", "-aub", "-aud",
-        "-m0", "-m1", "-m2", "_m0", "_m1", "sm0", "sm1", "guy", "matthew", "daniel"
+        "-inb", "-ind", "-m0", "-m1", "-m2", "_m0", "_m1", "guy", "matthew", "daniel", "james", "ryan"
     )
     private val knownFemaleTokens = listOf(
         "female", "-sfg", "-iob", "-iog", "-tpf", "-tpc", "-gba", "-gbc",
-        "-fis", "-aua", "-auc", "-f0", "-f1", "_f0", "_f1", "sf0", "sf1"
+        "-fis", "-aua", "-auc", "-ina", "-inc", "-f0", "-f1", "_f0", "_f1", "aria", "jenny", "sara", "emma"
     )
 
-    fun scoreMaleVoice(voice: Voice): Int {
+    fun detectGender(voice: Voice): VoiceGender {
         val name = voice.name.lowercase()
         val features = voice.features?.joinToString(" ")?.lowercase().orEmpty()
+
+        val hasFemale = features.contains("female") || knownFemaleTokens.any { name.contains(it) }
+        val hasMale = (features.contains("male") && !features.contains("female")) ||
+            (knownMaleTokens.any { name.contains(it) } && !name.contains("female"))
+
+        return when {
+            hasMale && !hasFemale -> VoiceGender.MALE
+            hasFemale && !hasMale -> VoiceGender.FEMALE
+            else -> VoiceGender.OTHER
+        }
+    }
+
+    private fun qualityScore(voice: Voice): Int {
         var score = 0
-
-        if (features.contains("male") && !features.contains("female")) score += 120
-        if (features.contains("female")) score -= 120
-        if (knownMaleTokens.any { name.contains(it) } && !name.contains("female")) score += 100
-        if (knownFemaleTokens.any { name.contains(it) }) score -= 100
-
-        if (voice.locale.country.equals(Locale.getDefault().country, ignoreCase = true)) score += 25
-        if (!voice.isNetworkConnectionRequired) score += 20
+        if (voice.locale.country.equals(Locale.getDefault().country, ignoreCase = true)) score += 30
+        if (!voice.isNetworkConnectionRequired) score += 25
         if (voice.quality >= Voice.QUALITY_HIGH) score += 15
         return score
     }
 
-    fun pickBestMaleVoice(voices: Set<Voice>?): Voice? {
-        if (voices.isNullOrEmpty()) return null
-        val targetLang = Locale.getDefault().language.ifBlank { "en" }
-        val langVoices = voices.filter { it.locale.language.equals(targetLang, ignoreCase = true) }
-            .ifEmpty { voices.filter { it.locale.language.equals("en", ignoreCase = true) } }
-            .ifEmpty { voices.toList() }
+    private fun normalizedKey(voice: Voice): String {
+        val base = voice.name.lowercase()
+            .replace(Regex("[-_](local|network)$"), "")
+        return "${voice.locale.language}_${voice.locale.country}_$base"
+    }
 
-        return langVoices.maxByOrNull { scoreMaleVoice(it) }
+    fun deduplicatedEnglishVoices(voices: Set<Voice>?): List<Voice> {
+        if (voices.isNullOrEmpty()) return emptyList()
+        return voices
+            .filter { it.locale.language.equals("en", ignoreCase = true) }
+            .groupBy { normalizedKey(it) }
+            .values
+            .map { group ->
+                // Prefer offline/local variant over network duplicate
+                group.minWithOrNull(
+                    compareBy<Voice> { it.isNetworkConnectionRequired }
+                        .thenByDescending { it.quality }
+                ) ?: group.first()
+            }
+    }
+
+    fun pickBestVoice(voices: Set<Voice>?, desiredGender: VoiceGender): Voice? {
+        val english = deduplicatedEnglishVoices(voices)
+        if (english.isEmpty()) return null
+
+        val matching = english.filter { detectGender(it) == desiredGender }
+        val pool = matching.ifEmpty { english }
+        return pool.maxByOrNull { qualityScore(it) }
     }
 
     fun listChoices(voices: Set<Voice>?): List<VoiceChoice> {
-        if (voices.isNullOrEmpty()) return emptyList()
-        val targetLang = Locale.getDefault().language.ifBlank { "en" }
-        return voices
-            .filter {
-                it.locale.language.equals(targetLang, ignoreCase = true) ||
-                    it.locale.language.equals("en", ignoreCase = true)
-            }
+        return deduplicatedEnglishVoices(voices)
             .map { v ->
-                val score = scoreMaleVoice(v)
+                val gender = detectGender(v)
+                val qScore = qualityScore(v)
                 VoiceChoice(
                     id = v.name,
-                    label = formatLabel(v, score),
-                    maleScore = score
+                    label = formatLabel(v, gender),
+                    gender = gender,
+                    score = qScore
                 )
             }
-            .sortedWith(compareByDescending<VoiceChoice> { it.maleScore }.thenBy { it.label })
+            .sortedWith(
+                compareBy<VoiceChoice> {
+                    when (it.gender) {
+                        VoiceGender.MALE -> 0
+                        VoiceGender.FEMALE -> 1
+                        VoiceGender.OTHER -> 2
+                    }
+                }.thenByDescending { it.score }.thenBy { it.label }
+            )
     }
 
-    private fun formatLabel(voice: Voice, maleScore: Int): String {
-        val country = voice.locale.country.ifBlank { voice.locale.language.uppercase() }
+    private fun formatLabel(voice: Voice, gender: VoiceGender): String {
+        val country = voice.locale.country.ifBlank { "EN" }
         val shortCode = voice.name
             .substringAfter("-x-", voice.name.substringAfterLast('-'))
-            .replace("-local", "")
-            .replace("-network", "")
+            .replace(Regex("[-_](local|network)$", RegexOption.IGNORE_CASE), "")
             .take(14)
-        val tag = when {
-            maleScore >= 80 -> "Male"
-            maleScore <= -80 -> "Female"
-            else -> "Voice"
+        val tag = when (gender) {
+            VoiceGender.MALE -> "Male"
+            VoiceGender.FEMALE -> "Female"
+            VoiceGender.OTHER -> "Neutral"
         }
-        val mode = if (voice.isNetworkConnectionRequired) "Net" else "Local"
-        return "$country · $shortCode ($tag, $mode)"
+        return "$country · $shortCode ($tag)"
     }
 }
 
@@ -107,13 +147,31 @@ class VoiceController(private val context: Context) {
     private var focusRequest: AudioFocusRequest? = null
 
     init {
-        tts = TextToSpeech(context) { status ->
+        createTtsEngine()
+    }
+
+    private fun createTtsEngine() {
+        val googleEngine = "com.google.android.tts"
+        val hasGoogleTts = try {
+            context.packageManager.getPackageInfo(googleEngine, 0)
+            true
+        } catch (_: PackageManager.NameNotFoundException) {
+            false
+        }
+
+        val listener = TextToSpeech.OnInitListener { status ->
             ttsReady = (status == TextToSpeech.SUCCESS)
             if (ttsReady) {
-                tts?.language = Locale.getDefault()
+                tts?.language = Locale.US
                 tts?.setSpeechRate(1.05f)
                 applySelectedVoice()
             }
+        }
+
+        tts = if (hasGoogleTts) {
+            TextToSpeech(context, listener, googleEngine)
+        } else {
+            TextToSpeech(context, listener)
         }
     }
 
@@ -132,10 +190,11 @@ class VoiceController(private val context: Context) {
             null
         } ?: return
 
-        val chosen = if (preferredVoiceName.isNotBlank()) {
-            voices.firstOrNull { it.name == preferredVoiceName } ?: VoiceCatalog.pickBestMaleVoice(voices)
-        } else {
-            VoiceCatalog.pickBestMaleVoice(voices)
+        val chosen = when (preferredVoiceName) {
+            VoiceCatalog.AUTO_MALE -> VoiceCatalog.pickBestVoice(voices, VoiceGender.MALE)
+            VoiceCatalog.AUTO_FEMALE -> VoiceCatalog.pickBestVoice(voices, VoiceGender.FEMALE)
+            else -> voices.firstOrNull { it.name == preferredVoiceName }
+                ?: VoiceCatalog.pickBestVoice(voices, VoiceGender.MALE)
         }
 
         if (chosen != null) {

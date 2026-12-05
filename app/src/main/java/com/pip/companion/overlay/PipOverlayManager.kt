@@ -1,9 +1,11 @@
 package com.pip.companion.overlay
 
+import android.animation.ArgbEvaluator
 import android.animation.ValueAnimator
 import android.content.Context
 import android.graphics.Color
 import android.graphics.PixelFormat
+import android.graphics.Rect
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Handler
@@ -14,6 +16,7 @@ import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.ViewTreeObserver
 import android.view.WindowInsets
 import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
@@ -52,7 +55,12 @@ class PipOverlayManager(
     private var pulseAnimator: ValueAnimator? = null
 
     private var cardView: FrameLayout? = null
+    private var cardColumn: LinearLayout? = null
+    private var cardBgDrawable: GradientDrawable? = null
+    private var cardBorderAnimator: ValueAnimator? = null
+    private var thinkingRowAnimator: ValueAnimator? = null
     private var cardParams: WindowManager.LayoutParams? = null
+    private var cardLayoutListener: ViewTreeObserver.OnGlobalLayoutListener? = null
     private var titleTextView: TextView? = null
     private var gameEditRow: LinearLayout? = null
     private var gameEditInput: EditText? = null
@@ -70,8 +78,10 @@ class PipOverlayManager(
     private var currentGameTitle: String? = null
     private var currentVoiceEnabled: Boolean = true
     private var currentWalkthroughMode: Boolean = false
+    private var lastMessages: List<ChatMessage> = emptyList()
     private var isBubbleShown = false
     private var isCardShown = false
+    private var lastImeOpenState = false
 
     private val dimRunnable = Runnable {
         if (currentState == BubbleState.IDLE && !isCardShown) {
@@ -212,19 +222,18 @@ class PipOverlayManager(
             currentGameTitle = gameTitle
             currentVoiceEnabled = voiceEnabled
             currentWalkthroughMode = walkthroughMode
+            lastMessages = messages.toList()
 
             if (isCardShown) {
                 refreshCardHeader()
-                renderMessages(messages)
+                renderMessages(lastMessages)
                 return@post
             }
 
             wakeBubble()
-            val metrics = windowManager.currentWindowMetrics
-            val bounds = metrics.bounds
-            val sysInsets = metrics.windowInsets.getInsets(WindowInsets.Type.statusBars())
-            val cardWidth = minOf((bounds.width() * 0.92f).toInt(), dp(440))
-            val defaultHeight = minOf((bounds.height() * 0.46f).toInt(), dp(420))
+            val bounds = windowManager.currentWindowMetrics.bounds
+            val cardWidth = minOf((bounds.width() * 0.92f).toInt(), dp(450))
+            val defaultHeight = minOf((bounds.height() * 0.56f).toInt(), dp(440))
 
             val root = FrameLayout(context)
             val cardBg = GradientDrawable().apply {
@@ -232,12 +241,14 @@ class PipOverlayManager(
                 cornerRadius = dp(20).toFloat()
                 setStroke(dp(1), Color.parseColor("#334155"))
             }
+            cardBgDrawable = cardBg
 
             val column = LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL
                 background = cardBg
                 setPadding(dp(14), dp(12), dp(14), dp(12))
             }
+            cardColumn = column
 
             // Header Row
             val headerRow = LinearLayout(context).apply {
@@ -345,7 +356,7 @@ class PipOverlayManager(
             val inputRow = LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                setPadding(0, dp(8), 0, 0)
+                setPadding(0, dp(6), 0, 0)
             }
 
             val micBtn = makeActionButton("🎤", "#1E293B", "#FFFFFF").apply {
@@ -359,10 +370,10 @@ class PipOverlayManager(
                 setTextColor(Color.WHITE)
                 textSize = 14f
                 inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
-                imeOptions = EditorInfo.IME_ACTION_SEND
+                imeOptions = EditorInfo.IME_ACTION_SEND or EditorInfo.IME_FLAG_NO_EXTRACT_UI
                 maxLines = 2
                 background = makeInputBackground()
-                setPadding(dp(12), dp(8), dp(12), dp(8))
+                setPadding(dp(12), dp(7), dp(12), dp(7))
                 setOnEditorActionListener { _, actionId, _ ->
                     if (actionId == EditorInfo.IME_ACTION_SEND) {
                         submitPromptText()
@@ -376,13 +387,13 @@ class PipOverlayManager(
                 setOnClickListener { submitPromptText() }
             }
 
-            inputRow.addView(micBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(40)).apply {
+            inputRow.addView(micBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(38)).apply {
                 marginEnd = dp(6)
             })
             inputRow.addView(input, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
                 marginEnd = dp(6)
             })
-            inputRow.addView(sendBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(40)))
+            inputRow.addView(sendBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(38)))
             column.addView(inputRow)
 
             root.addView(
@@ -398,42 +409,92 @@ class PipOverlayManager(
                     WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
                 PixelFormat.TRANSLUCENT
             ).apply {
-                gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-                y = sysInsets.top + dp(12)
+                gravity = Gravity.CENTER
+                x = 0
+                y = 0
                 softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
             }
 
-            // Live IME inset tracking so the keyboard NEVER covers the text input box
+            fun repositionForKeyboard(imeBottomPx: Int, statusTopPx: Int) {
+                val curBounds = windowManager.currentWindowMetrics.bounds
+                val imeOpen = imeBottomPx > dp(60)
+                val targetWidth = minOf((curBounds.width() * 0.92f).toInt(), dp(450))
+
+                if (imeOpen) {
+                    val topOffset = maxOf(statusTopPx + dp(2), dp(4))
+                    val available = (curBounds.height() - topOffset - imeBottomPx - dp(6)).coerceAtLeast(dp(116))
+                    val maxWanted = minOf((curBounds.height() * 0.56f).toInt(), dp(440))
+                    val targetHeight = minOf(maxWanted, available)
+
+                    if (params.gravity != (Gravity.TOP or Gravity.CENTER_HORIZONTAL) ||
+                        params.y != topOffset ||
+                        params.height != targetHeight ||
+                        params.width != targetWidth
+                    ) {
+                        params.gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                        params.y = topOffset
+                        params.width = targetWidth
+                        params.height = targetHeight
+                        cardColumn?.setPadding(dp(12), dp(8), dp(12), dp(8))
+                        try {
+                            windowManager.updateViewLayout(root, params)
+                            messagesScroll?.post { messagesScroll?.fullScroll(View.FOCUS_DOWN) }
+                        } catch (_: Throwable) {
+                        }
+                    }
+                } else {
+                    val centerHeight = minOf((curBounds.height() * 0.56f).toInt(), dp(440))
+                    if (params.gravity != Gravity.CENTER ||
+                        params.y != 0 ||
+                        params.height != centerHeight ||
+                        params.width != targetWidth ||
+                        lastImeOpenState
+                    ) {
+                        params.gravity = Gravity.CENTER
+                        params.x = 0
+                        params.y = 0
+                        params.width = targetWidth
+                        params.height = centerHeight
+                        cardColumn?.setPadding(dp(14), dp(12), dp(14), dp(12))
+                        try {
+                            windowManager.updateViewLayout(root, params)
+                        } catch (_: Throwable) {
+                        }
+                    }
+                }
+                lastImeOpenState = imeOpen
+            }
+
             root.setOnApplyWindowInsetsListener { _, insets ->
                 val imeBottom = insets.getInsets(WindowInsets.Type.ime()).bottom
                 val statusTop = insets.getInsets(WindowInsets.Type.statusBars()).top
-                val navBottom = insets.getInsets(WindowInsets.Type.navigationBars()).bottom
-                val curBounds = windowManager.currentWindowMetrics.bounds
-                val topOffset = if (imeBottom > 0) dp(6) else (statusTop + dp(12))
-                val bottomReserve = maxOf(imeBottom, navBottom)
-                val maxWanted = minOf((curBounds.height() * 0.52f).toInt(), dp(450))
-                val available = (curBounds.height() - topOffset - bottomReserve - dp(12)).coerceAtLeast(dp(180))
-                val targetHeight = minOf(maxWanted, available)
-
-                if (params.height != targetHeight || params.y != topOffset) {
-                    params.height = targetHeight
-                    params.y = topOffset
-                    try {
-                        windowManager.updateViewLayout(root, params)
-                        messagesScroll?.post { messagesScroll?.fullScroll(View.FOCUS_DOWN) }
-                    } catch (_: Throwable) {
-                    }
-                }
+                repositionForKeyboard(imeBottom, statusTop)
                 insets
             }
+
+            val globalListener = ViewTreeObserver.OnGlobalLayoutListener {
+                val visibleRect = Rect()
+                root.getWindowVisibleDisplayFrame(visibleRect)
+                val screenH = windowManager.currentWindowMetrics.bounds.height()
+                val inferredIme = if (visibleRect.bottom in 1 until screenH) {
+                    (screenH - visibleRect.bottom).coerceAtLeast(0)
+                } else {
+                    0
+                }
+                repositionForKeyboard(inferredIme, visibleRect.top)
+            }
+            root.viewTreeObserver.addOnGlobalLayoutListener(globalListener)
+            cardLayoutListener = globalListener
 
             try {
                 windowManager.addView(root, params)
                 cardView = root
                 cardParams = params
                 isCardShown = true
+                lastImeOpenState = false
                 refreshCardHeader()
-                renderMessages(messages)
+                renderMessages(lastMessages)
+                updateCardThinkingGlow(currentState == BubbleState.THINKING)
             } catch (_: Throwable) {
             }
         }
@@ -442,7 +503,17 @@ class PipOverlayManager(
     fun closeCard(notify: Boolean = true) {
         mainHandler.post {
             val wasOpen = isCardShown
+            cardBorderAnimator?.cancel()
+            cardBorderAnimator = null
+            thinkingRowAnimator?.cancel()
+            thinkingRowAnimator = null
+
             cardView?.let { view ->
+                cardLayoutListener?.let { listener ->
+                    if (view.viewTreeObserver.isAlive) {
+                        view.viewTreeObserver.removeOnGlobalLayoutListener(listener)
+                    }
+                }
                 try {
                     val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
                     imm.hideSoftInputFromWindow(view.windowToken, 0)
@@ -454,8 +525,12 @@ class PipOverlayManager(
                 }
             }
             cardView = null
+            cardColumn = null
+            cardBgDrawable = null
+            cardLayoutListener = null
             cardParams = null
             isCardShown = false
+            lastImeOpenState = false
             scheduleAutoDim()
             if (notify && wasOpen) onCardClosed()
         }
@@ -465,8 +540,11 @@ class PipOverlayManager(
 
     fun updateState(state: BubbleState, statusMessage: String? = null) {
         mainHandler.post {
+            val prevState = currentState
             currentState = state
             updateBubbleVisuals()
+            updateCardThinkingGlow(state == BubbleState.THINKING)
+
             statusBannerView?.apply {
                 if (statusMessage.isNullOrBlank()) {
                     visibility = View.GONE
@@ -476,6 +554,11 @@ class PipOverlayManager(
                 }
             }
             micButton?.text = if (state == BubbleState.LISTENING) "⏹" else "🎤"
+
+            if ((prevState == BubbleState.THINKING) != (state == BubbleState.THINKING)) {
+                renderMessages(lastMessages)
+            }
+
             if (state == BubbleState.IDLE) scheduleAutoDim() else wakeBubble()
         }
     }
@@ -491,10 +574,13 @@ class PipOverlayManager(
 
     fun renderMessages(messages: List<ChatMessage>) {
         mainHandler.post {
+            lastMessages = messages.toList()
             val container = messagesContainer ?: return@post
+            thinkingRowAnimator?.cancel()
+            thinkingRowAnimator = null
             container.removeAllViews()
 
-            if (messages.isEmpty()) {
+            if (messages.isEmpty() && currentState != BubbleState.THINKING) {
                 val gameLabel = currentGameTitle ?: "your game"
                 val intro = TextView(context).apply {
                     text = "Ask Pip about $gameLabel: tips, puzzles, where to go next, or how to beat a boss.\n\nTap 🎤 to ask out loud, or tap ✎ above to set the game name."
@@ -543,7 +629,66 @@ class PipOverlayManager(
                 container.addView(wrapper)
             }
 
+            // Animated glowing thinking bubble in chat feed while awaiting Gemini
+            if (currentState == BubbleState.THINKING) {
+                val thinkingBg = GradientDrawable().apply {
+                    setColor(Color.parseColor("#1B2840"))
+                    cornerRadius = dp(14).toFloat()
+                    setStroke(dp(1), Color.parseColor("#38BDF8"))
+                }
+                val thinkingTv = TextView(context).apply {
+                    text = "✦ Pip is thinking..."
+                    setTextColor(Color.parseColor("#7DD3FC"))
+                    textSize = 13.5f
+                    typeface = Typeface.DEFAULT_BOLD
+                    background = thinkingBg
+                    setPadding(dp(12), dp(8), dp(12), dp(8))
+                }
+                val wrapper = LinearLayout(context).apply {
+                    orientation = LinearLayout.VERTICAL
+                    gravity = Gravity.START
+                    setPadding(0, dp(4), 0, dp(4))
+                    addView(thinkingTv)
+                }
+                container.addView(wrapper)
+
+                thinkingRowAnimator = ValueAnimator.ofFloat(0.45f, 1.0f).apply {
+                    duration = 700L
+                    repeatMode = ValueAnimator.REVERSE
+                    repeatCount = ValueAnimator.INFINITE
+                    addUpdateListener { anim ->
+                        thinkingTv.alpha = anim.animatedValue as Float
+                    }
+                    start()
+                }
+            }
+
             messagesScroll?.post { messagesScroll?.fullScroll(View.FOCUS_DOWN) }
+        }
+    }
+
+    private fun updateCardThinkingGlow(thinking: Boolean) {
+        val bg = cardBgDrawable ?: return
+        cardBorderAnimator?.cancel()
+        cardBorderAnimator = null
+
+        if (thinking) {
+            val evaluator = ArgbEvaluator()
+            val cyan = Color.parseColor("#38BDF8")
+            val gold = Color.parseColor("#FBBF24")
+            cardBorderAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+                duration = 850L
+                repeatMode = ValueAnimator.REVERSE
+                repeatCount = ValueAnimator.INFINITE
+                addUpdateListener { anim ->
+                    val fraction = anim.animatedValue as Float
+                    val strokeColor = evaluator.evaluate(fraction, cyan, gold) as Int
+                    bg.setStroke(dp(2), strokeColor)
+                }
+                start()
+            }
+        } else {
+            bg.setStroke(dp(1), Color.parseColor("#334155"))
         }
     }
 
@@ -641,7 +786,7 @@ class PipOverlayManager(
             typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
             background = bg
-            setPadding(dp(12), dp(8), dp(12), dp(8))
+            setPadding(dp(12), dp(7), dp(12), dp(7))
         }
     }
 

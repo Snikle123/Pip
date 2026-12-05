@@ -89,6 +89,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.LifecycleOwner
 import com.pip.companion.audio.VoiceCatalog
 import com.pip.companion.audio.VoiceChoice
+import com.pip.companion.audio.VoiceGender
 import com.pip.companion.data.DEFAULT_EMULATOR_PACKAGES
 import com.pip.companion.data.PipPreferences
 import com.pip.companion.data.PipSettings
@@ -112,6 +113,12 @@ private enum class AppListFilter(val label: String) {
     ALL("All"),
     EMULATORS("Emulators"),
     CHECKED("Checked")
+}
+
+private enum class VoiceGenderFilter(val label: String) {
+    ALL("All Voices"),
+    MALE("Male"),
+    FEMALE("Female")
 }
 
 class MainActivity : ComponentActivity() {
@@ -171,7 +178,6 @@ private fun PipDashboardScreen(
         micGranted = granted
     }
 
-    // Refresh permissions automatically whenever returning from Android Settings
     DisposableEffect(context) {
         val lifecycleOwner = context as? LifecycleOwner
         val observer = LifecycleEventObserver { _, event ->
@@ -202,19 +208,31 @@ private fun PipDashboardScreen(
         }
     }
 
-    // Local TTS instance for voice picker & preview
     var voiceChoices by remember { mutableStateOf<List<VoiceChoice>>(emptyList()) }
+    var voiceGenderFilter by remember { mutableStateOf(VoiceGenderFilter.ALL) }
     var showVoiceList by remember { mutableStateOf(false) }
     var previewTts by remember { mutableStateOf<TextToSpeech?>(null) }
 
     DisposableEffect(Unit) {
         var engine: TextToSpeech? = null
-        engine = TextToSpeech(context) { status ->
+        val googleEngine = "com.google.android.tts"
+        val hasGoogleTts = try {
+            context.packageManager.getPackageInfo(googleEngine, 0)
+            true
+        } catch (_: PackageManager.NameNotFoundException) {
+            false
+        }
+        val listener = TextToSpeech.OnInitListener { status ->
             if (status == TextToSpeech.SUCCESS) {
-                engine?.language = Locale.getDefault()
+                engine?.language = Locale.US
                 voiceChoices = VoiceCatalog.listChoices(engine?.voices)
                 previewTts = engine
             }
+        }
+        engine = if (hasGoogleTts) {
+            TextToSpeech(context, listener, googleEngine)
+        } else {
+            TextToSpeech(context, listener)
         }
         onDispose {
             try {
@@ -228,10 +246,10 @@ private fun PipDashboardScreen(
 
     fun previewVoice(voiceId: String) {
         val tts = previewTts ?: return
-        val target = if (voiceId.isNotBlank()) {
-            tts.voices?.firstOrNull { it.name == voiceId }
-        } else {
-            VoiceCatalog.pickBestMaleVoice(tts.voices)
+        val target = when (voiceId) {
+            VoiceCatalog.AUTO_MALE -> VoiceCatalog.pickBestVoice(tts.voices, VoiceGender.MALE)
+            VoiceCatalog.AUTO_FEMALE -> VoiceCatalog.pickBestVoice(tts.voices, VoiceGender.FEMALE)
+            else -> tts.voices?.firstOrNull { it.name == voiceId }
         }
         if (target != null) {
             try {
@@ -292,11 +310,19 @@ private fun PipDashboardScreen(
             )
     }
 
+    val filteredVoices = remember(voiceChoices, voiceGenderFilter) {
+        when (voiceGenderFilter) {
+            VoiceGenderFilter.ALL -> voiceChoices
+            VoiceGenderFilter.MALE -> voiceChoices.filter { it.gender == VoiceGender.MALE }
+            VoiceGenderFilter.FEMALE -> voiceChoices.filter { it.gender == VoiceGender.FEMALE }
+        }
+    }
+
     val activeVoiceLabel = remember(settings.voiceName, voiceChoices) {
-        if (settings.voiceName.isBlank()) {
-            "Auto (Best Male Voice)"
-        } else {
-            voiceChoices.firstOrNull { it.id == settings.voiceName }?.label ?: settings.voiceName
+        when (settings.voiceName) {
+            VoiceCatalog.AUTO_MALE -> "Auto (Best English Male)"
+            VoiceCatalog.AUTO_FEMALE -> "Auto (Best English Female)"
+            else -> voiceChoices.firstOrNull { it.id == settings.voiceName }?.label ?: settings.voiceName
         }
     }
 
@@ -327,7 +353,7 @@ private fun PipDashboardScreen(
                     }
                     Spacer(Modifier.width(12.dp))
                     Column {
-                        Text("Pip v1.1", color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold)
+                        Text("Pip v1.2", color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold)
                         Text("AI Gaming Overlay Companion", color = Color(0xFF94A3B8), fontSize = 13.sp)
                     }
                 }
@@ -492,7 +518,6 @@ private fun PipDashboardScreen(
                     onCheckedChange = { scope.launch { prefs.setVoiceEnabled(it) } }
                 )
 
-                // Voice Picker Row
                 Spacer(Modifier.height(6.dp))
                 Row(
                     modifier = Modifier
@@ -506,7 +531,7 @@ private fun PipDashboardScreen(
                     Icon(Icons.Rounded.RecordVoiceOver, contentDescription = null, tint = Color(0xFF38BDF8), modifier = Modifier.size(20.dp))
                     Spacer(Modifier.width(10.dp))
                     Column(modifier = Modifier.weight(1f)) {
-                        Text("Pip's Voice", color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 13.5f.sp)
+                        Text("Pip's Voice (English)", color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 13.5f.sp)
                         Text(activeVoiceLabel, color = Color(0xFF94A3B8), fontSize = 12.sp)
                     }
                     OutlinedButton(
@@ -523,11 +548,28 @@ private fun PipDashboardScreen(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
+                        VoiceGenderFilter.entries.forEach { gf ->
+                            FilterChip(
+                                selected = voiceGenderFilter == gf,
+                                onClick = { voiceGenderFilter = gf },
+                                label = { Text(gf.label, fontSize = 11.5.sp) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = Color(0xFFFBBF24),
+                                    selectedLabelColor = Color(0xFF0F172A)
+                                )
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
                         FilterChip(
-                            selected = settings.voiceName.isBlank(),
+                            selected = settings.voiceName == VoiceCatalog.AUTO_MALE,
                             onClick = {
-                                scope.launch { prefs.setVoiceName("") }
-                                previewVoice("")
+                                scope.launch { prefs.setVoiceName(VoiceCatalog.AUTO_MALE) }
+                                previewVoice(VoiceCatalog.AUTO_MALE)
                             },
                             label = { Text("Auto (Male)", fontSize = 12.sp) },
                             colors = FilterChipDefaults.filterChipColors(
@@ -535,7 +577,19 @@ private fun PipDashboardScreen(
                                 selectedLabelColor = Color(0xFF0F172A)
                             )
                         )
-                        voiceChoices.take(20).forEach { choice ->
+                        FilterChip(
+                            selected = settings.voiceName == VoiceCatalog.AUTO_FEMALE,
+                            onClick = {
+                                scope.launch { prefs.setVoiceName(VoiceCatalog.AUTO_FEMALE) }
+                                previewVoice(VoiceCatalog.AUTO_FEMALE)
+                            },
+                            label = { Text("Auto (Female)", fontSize = 12.sp) },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = Color(0xFF38BDF8),
+                                selectedLabelColor = Color(0xFF0F172A)
+                            )
+                        )
+                        filteredVoices.forEach { choice ->
                             FilterChip(
                                 selected = settings.voiceName == choice.id,
                                 onClick = {
