@@ -73,6 +73,7 @@ class PipOverlayManager(
     private var micButton: TextView? = null
 
     private var pointerHostView: FrameLayout? = null
+    private var pointerPulseAnimator: ValueAnimator? = null
     private var isPeekingForPointer = false
     private var onPointerFinishedCallback: (() -> Unit)? = null
     private val pointerDismissRunnable = Runnable {
@@ -726,13 +727,75 @@ class PipOverlayManager(
             val screenW = bounds.width().coerceAtLeast(1)
             val screenH = bounds.height().coerceAtLeast(1)
 
+            val boxSize = dp(190)
+            val targetX = (screenW * x).toInt()
+            val targetY = (screenH * y).toInt()
+            val winX = (targetX - boxSize / 2).coerceIn(0, (screenW - boxSize).coerceAtLeast(0))
+            val winY = (targetY - boxSize / 2).coerceIn(0, (screenH - boxSize).coerceAtLeast(0))
+
+            // Localized overlay window (same category as floating bubble so One UI never suppresses it)
             val host = FrameLayout(context)
-            val pv = PointerOverlayView(context, x, y, label)
-            host.addView(pv, FrameLayout.LayoutParams(screenW, screenH))
+
+            val outerGlowDrawable = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.parseColor("#2238BDF8"))
+                setStroke(dp(5), Color.parseColor("#38BDF8"))
+            }
+            val outerGlowView = View(context).apply {
+                background = outerGlowDrawable
+            }
+            host.addView(
+                outerGlowView,
+                FrameLayout.LayoutParams(dp(116), dp(116), Gravity.CENTER)
+            )
+
+            val innerRingDrawable = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.parseColor("#33FDE047"))
+                setStroke(dp(4), Color.parseColor("#FDE047"))
+            }
+            val innerRingView = View(context).apply {
+                background = innerRingDrawable
+            }
+            host.addView(
+                innerRingView,
+                FrameLayout.LayoutParams(dp(78), dp(78), Gravity.CENTER)
+            )
+
+            if (!label.isNullOrBlank()) {
+                val pillBg = GradientDrawable().apply {
+                    setColor(Color.parseColor("#F20F172A"))
+                    cornerRadius = dp(12).toFloat()
+                    setStroke(dp(2), Color.parseColor("#FDE047"))
+                }
+                val labelView = TextView(context).apply {
+                    text = label
+                    setTextColor(Color.WHITE)
+                    textSize = 12.5f
+                    typeface = Typeface.DEFAULT_BOLD
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                    background = pillBg
+                    setPadding(dp(10), dp(4), dp(10), dp(4))
+                }
+                val pillGravity = if (winY > dp(40)) {
+                    Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                } else {
+                    Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+                }
+                host.addView(
+                    labelView,
+                    FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        pillGravity
+                    )
+                )
+            }
 
             val params = WindowManager.LayoutParams(
-                screenW,
-                screenH,
+                boxSize,
+                boxSize,
                 WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
                 WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
                     WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
@@ -740,15 +803,28 @@ class PipOverlayManager(
                 PixelFormat.TRANSLUCENT
             ).apply {
                 gravity = Gravity.TOP or Gravity.START
-                this.x = 0
-                this.y = 0
+                this.x = winX
+                this.y = winY
             }
 
             try {
                 windowManager.addView(host, params)
                 pointerHostView = host
+
+                pointerPulseAnimator = ValueAnimator.ofFloat(0.88f, 1.15f).apply {
+                    duration = 600L
+                    repeatMode = ValueAnimator.REVERSE
+                    repeatCount = ValueAnimator.INFINITE
+                    addUpdateListener { anim ->
+                        val s = anim.animatedValue as Float
+                        outerGlowView.scaleX = s
+                        outerGlowView.scaleY = s
+                    }
+                    start()
+                }
+
                 mainHandler.removeCallbacks(pointerDismissRunnable)
-                mainHandler.postDelayed(pointerDismissRunnable, 4500L)
+                mainHandler.postDelayed(pointerDismissRunnable, 5500L)
             } catch (_: Throwable) {
                 if (isPeekingForPointer) {
                     isPeekingForPointer = false
@@ -764,6 +840,9 @@ class PipOverlayManager(
     fun removePointer() {
         mainHandler.post {
             mainHandler.removeCallbacks(pointerDismissRunnable)
+            pointerPulseAnimator?.cancel()
+            pointerPulseAnimator = null
+
             val hadPointer = pointerHostView != null
             pointerHostView?.let {
                 try {

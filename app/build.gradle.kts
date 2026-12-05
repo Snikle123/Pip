@@ -12,33 +12,26 @@ android {
         applicationId = "com.pip.companion"
         minSdk = 30
         targetSdk = 36
-        versionCode = 5
-        versionName = "1.3.1"
+        versionCode = 6
+        versionName = "1.3.2"
     }
 
     signingConfigs {
         create("pipPersistent") {
-            val ks = file("pip-signing.keystore")
-            if (ks.exists()) {
-                storeFile = ks
-                storePassword = "pipcompanion"
-                keyAlias = "pipkey"
-                keyPassword = "pipcompanion"
-            }
+            storeFile = file("pip-signing.keystore")
+            storePassword = "pipcompanion"
+            keyAlias = "pipkey"
+            keyPassword = "pipcompanion"
         }
     }
 
     buildTypes {
         debug {
-            if (file("pip-signing.keystore").exists()) {
-                signingConfig = signingConfigs.getByName("pipPersistent")
-            }
+            signingConfig = signingConfigs.getByName("pipPersistent")
         }
         release {
             isMinifyEnabled = false
-            if (file("pip-signing.keystore").exists()) {
-                signingConfig = signingConfigs.getByName("pipPersistent")
-            }
+            signingConfig = signingConfigs.getByName("pipPersistent")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
