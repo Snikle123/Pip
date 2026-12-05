@@ -72,8 +72,12 @@ class PipOverlayManager(
     private var promptInput: EditText? = null
     private var micButton: TextView? = null
 
-    private var pointerView: PointerOverlayView? = null
+    private var pointerHostView: FrameLayout? = null
     private var isPeekingForPointer = false
+    private var onPointerFinishedCallback: (() -> Unit)? = null
+    private val pointerDismissRunnable = Runnable {
+        removePointer()
+    }
 
     private var currentState: BubbleState = BubbleState.IDLE
     private var currentGameTitle: String? = null
@@ -511,6 +515,7 @@ class PipOverlayManager(
         mainHandler.post {
             val wasOpen = isCardShown
             isPeekingForPointer = false
+            onPointerFinishedCallback = null
             cardBorderAnimator?.cancel()
             cardBorderAnimator = null
             thinkingRowAnimator?.cancel()
@@ -545,6 +550,8 @@ class PipOverlayManager(
     }
 
     fun isCardOpen(): Boolean = isCardShown
+
+    fun isPointerVisible(): Boolean = pointerHostView != null
 
     fun updateState(state: BubbleState, statusMessage: String? = null) {
         mainHandler.post {
@@ -699,52 +706,84 @@ class PipOverlayManager(
         }
     }
 
-    fun showPointer(x: Float, y: Float, label: String?, autoPeekCard: Boolean = true) {
+    fun showPointer(
+        x: Float,
+        y: Float,
+        label: String?,
+        autoPeekCard: Boolean = true,
+        onFinished: (() -> Unit)? = null
+    ) {
         mainHandler.post {
             removePointer()
+            onPointerFinishedCallback = onFinished
+
             if (autoPeekCard && isCardShown) {
                 isPeekingForPointer = true
                 cardView?.visibility = View.GONE
             }
 
-            val pv = PointerOverlayView(context, x, y, label) {
-                removePointer()
-            }
+            val bounds = windowManager.currentWindowMetrics.bounds
+            val screenW = bounds.width().coerceAtLeast(1)
+            val screenH = bounds.height().coerceAtLeast(1)
+
+            val host = FrameLayout(context)
+            val pv = PointerOverlayView(context, x, y, label)
+            host.addView(pv, FrameLayout.LayoutParams(screenW, screenH))
+
             val params = WindowManager.LayoutParams(
-                WindowManager.LayoutParams.MATCH_PARENT,
-                WindowManager.LayoutParams.MATCH_PARENT,
+                screenW,
+                screenH,
                 WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
                 WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
                     WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                     WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
                 PixelFormat.TRANSLUCENT
-            )
+            ).apply {
+                gravity = Gravity.TOP or Gravity.START
+                this.x = 0
+                this.y = 0
+            }
+
             try {
-                windowManager.addView(pv, params)
-                pointerView = pv
+                windowManager.addView(host, params)
+                pointerHostView = host
+                mainHandler.removeCallbacks(pointerDismissRunnable)
+                mainHandler.postDelayed(pointerDismissRunnable, 4500L)
             } catch (_: Throwable) {
                 if (isPeekingForPointer) {
                     isPeekingForPointer = false
                     if (isCardShown) cardView?.visibility = View.VISIBLE
                 }
+                val cb = onPointerFinishedCallback
+                onPointerFinishedCallback = null
+                cb?.invoke()
             }
         }
     }
 
     fun removePointer() {
         mainHandler.post {
-            pointerView?.let {
+            mainHandler.removeCallbacks(pointerDismissRunnable)
+            val hadPointer = pointerHostView != null
+            pointerHostView?.let {
                 try {
                     windowManager.removeView(it)
                 } catch (_: Throwable) {
                 }
             }
-            pointerView = null
+            pointerHostView = null
+
             if (isPeekingForPointer) {
                 isPeekingForPointer = false
                 if (isCardShown) {
                     cardView?.visibility = View.VISIBLE
                 }
+            }
+
+            if (hadPointer) {
+                val cb = onPointerFinishedCallback
+                onPointerFinishedCallback = null
+                cb?.invoke()
             }
         }
     }

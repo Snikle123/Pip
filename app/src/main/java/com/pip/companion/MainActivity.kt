@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.AudioAttributes
+import android.media.AudioManager
 import android.net.Uri
 import android.os.Bundle
 import android.os.PowerManager
@@ -267,7 +268,10 @@ private fun PipDashboardScreen(
             }
         }
         tts.setSpeechRate(1.05f)
-        tts.speak("Hey, I'm Pip. Ready when you need a hint!", TextToSpeech.QUEUE_FLUSH, null, "pip_preview")
+        val params = Bundle().apply {
+            putString(TextToSpeech.Engine.KEY_PARAM_STREAM, AudioManager.STREAM_ACCESSIBILITY.toString())
+        }
+        tts.speak("Hey, I'm Pip. Ready when you need a hint!", TextToSpeech.QUEUE_FLUSH, params, "pip_preview")
     }
 
     var apiKeyDraft by remember(settings.apiKey) { mutableStateOf(settings.apiKey) }
@@ -362,7 +366,7 @@ private fun PipDashboardScreen(
                     }
                     Spacer(Modifier.width(12.dp))
                     Column {
-                        Text("Pip v1.3", color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold)
+                        Text("Pip v1.3.1", color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold)
                         Text("AI Gaming Overlay Companion", color = Color(0xFF94A3B8), fontSize = 13.sp)
                     }
                 }
@@ -522,14 +526,14 @@ private fun PipDashboardScreen(
             SectionCard(title = "Voice, Hints & Controller Hotkey", icon = Icons.Rounded.Gamepad) {
                 ToggleRow(
                     title = "Speak Replies Aloud",
-                    subtitle = "Reads Pip's answers out loud while you play",
+                    subtitle = "Reads Pip's answers out loud on the Accessibility audio stream",
                     checked = settings.voiceEnabled,
                     onCheckedChange = { scope.launch { prefs.setVoiceEnabled(it) } }
                 )
 
                 ToggleRow(
                     title = "Lower Game Volume While Listening / Speaking",
-                    subtitle = "Temporarily turns down emulator volume so Pip is easy to hear",
+                    subtitle = "Lowers game media volume while keeping Pip's voice loud",
                     checked = settings.duckGameVolume,
                     onCheckedChange = { scope.launch { prefs.setDuckGameVolume(it) } }
                 )
@@ -651,6 +655,12 @@ private fun PipDashboardScreen(
                 }
 
                 Spacer(Modifier.height(8.dp))
+                ToggleRow(
+                    title = "Auto-Minimize Card After Answer",
+                    subtitle = "Returns Pip back to the corner bubble once it finishes answering",
+                    checked = settings.autoMinimizeAfterReply,
+                    onCheckedChange = { scope.launch { prefs.setAutoMinimizeAfterReply(it) } }
+                )
                 ToggleRow(
                     title = "Auto-Minimize Card When Circling Screen",
                     subtitle = "Briefly hides Pip's window so you clearly see the glowing ring",

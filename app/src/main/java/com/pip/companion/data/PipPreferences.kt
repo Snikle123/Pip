@@ -24,6 +24,7 @@ data class PipSettings(
     val duckGameVolume: Boolean = true,
     val duckVolumePercent: Int = 20,
     val autoPeekPointer: Boolean = true,
+    val autoMinimizeAfterReply: Boolean = true,
     val walkthroughMode: Boolean = false,
     val alwaysShowBubble: Boolean = false,
     val shizukuEnabled: Boolean = true,
@@ -65,6 +66,7 @@ class PipPreferences(private val context: Context) {
         val DUCK_GAME_VOLUME = booleanPreferencesKey("duck_game_volume")
         val DUCK_VOLUME_PERCENT = intPreferencesKey("duck_volume_percent")
         val AUTO_PEEK_POINTER = booleanPreferencesKey("auto_peek_pointer")
+        val AUTO_MINIMIZE_AFTER_REPLY = booleanPreferencesKey("auto_minimize_after_reply")
         val WALKTHROUGH_MODE = booleanPreferencesKey("walkthrough_mode")
         val ALWAYS_SHOW_BUBBLE = booleanPreferencesKey("always_show_bubble")
         val SHIZUKU_ENABLED = booleanPreferencesKey("shizuku_enabled")
@@ -82,6 +84,7 @@ class PipPreferences(private val context: Context) {
             duckGameVolume = prefs[Keys.DUCK_GAME_VOLUME] ?: true,
             duckVolumePercent = (prefs[Keys.DUCK_VOLUME_PERCENT] ?: 20).coerceIn(0, 80),
             autoPeekPointer = prefs[Keys.AUTO_PEEK_POINTER] ?: true,
+            autoMinimizeAfterReply = prefs[Keys.AUTO_MINIMIZE_AFTER_REPLY] ?: true,
             walkthroughMode = prefs[Keys.WALKTHROUGH_MODE] ?: false,
             alwaysShowBubble = prefs[Keys.ALWAYS_SHOW_BUBBLE] ?: false,
             shizukuEnabled = prefs[Keys.SHIZUKU_ENABLED] ?: true,
@@ -120,6 +123,10 @@ class PipPreferences(private val context: Context) {
 
     suspend fun setAutoPeekPointer(enabled: Boolean) {
         context.dataStore.edit { it[Keys.AUTO_PEEK_POINTER] = enabled }
+    }
+
+    suspend fun setAutoMinimizeAfterReply(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.AUTO_MINIMIZE_AFTER_REPLY] = enabled }
     }
 
     suspend fun setWalkthroughMode(walkthrough: Boolean) {

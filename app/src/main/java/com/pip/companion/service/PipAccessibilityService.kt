@@ -86,6 +86,7 @@ class PipAccessibilityService : AccessibilityService() {
     private var isSpeaking = false
     private var isTestingFromApp = false
     private var hideDebounceJob: Job? = null
+    private var autoMinimizeJob: Job? = null
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -127,14 +128,27 @@ class PipAccessibilityService : AccessibilityService() {
                 scope.launch { prefs.saveBubblePosition(bucket, x, y) }
             },
             onReplayPointer = { x, y, label ->
-                overlay.showPointer(x, y, label, autoPeekCard = true)
+                autoMinimizeJob?.cancel()
+                overlay.showPointer(
+                    x = x,
+                    y = y,
+                    label = label,
+                    autoPeekCard = true,
+                    onFinished = {
+                        if (settings.autoMinimizeAfterReply && !isSpeaking && !isListening && !isBusy) {
+                            overlay.closeCard(notify = true)
+                        }
+                    }
+                )
             },
             onCardClosed = {
+                autoMinimizeJob?.cancel()
                 isTestingFromApp = false
                 evaluateBubbleVisibility(immediate = false)
             }
         )
         overlay.onBubbleTapCallback = {
+            autoMinimizeJob?.cancel()
             overlay.openCard(chatHistory, detectedGameTitle, settings.voiceEnabled, settings.walkthroughMode)
         }
 
@@ -232,6 +246,7 @@ class PipAccessibilityService : AccessibilityService() {
         _isManualOverlayEnabled.value = false
         notifyTileState()
         hideDebounceJob?.cancel()
+        autoMinimizeJob?.cancel()
         overlay.hideBubble()
         voice.release()
         shizuku.unbind()
@@ -242,6 +257,7 @@ class PipAccessibilityService : AccessibilityService() {
     fun openPipOverlayNow() {
         isTestingFromApp = true
         hideDebounceJob?.cancel()
+        autoMinimizeJob?.cancel()
         scope.launch {
             val bucket = overlay.currentOrientationBucket()
             val saved = prefs.getBubblePositionFlow(bucket).first()
@@ -356,6 +372,7 @@ class PipAccessibilityService : AccessibilityService() {
 
     private fun triggerHotkeyVoiceSession() {
         hideDebounceJob?.cancel()
+        autoMinimizeJob?.cancel()
         scope.launch {
             val bucket = overlay.currentOrientationBucket()
             val saved = prefs.getBubblePositionFlow(bucket).first()
@@ -379,6 +396,7 @@ class PipAccessibilityService : AccessibilityService() {
 
     private fun startVoiceInput() {
         hideDebounceJob?.cancel()
+        autoMinimizeJob?.cancel()
         isListening = true
         overlay.updateState(BubbleState.LISTENING, "Listening... speak your question")
         voice.startListening(
@@ -396,9 +414,24 @@ class PipAccessibilityService : AccessibilityService() {
         )
     }
 
+    private fun scheduleAutoMinimizeIfEnabled(delayMs: Long) {
+        if (!settings.autoMinimizeAfterReply) return
+        autoMinimizeJob?.cancel()
+        autoMinimizeJob = scope.launch {
+            if (delayMs > 0L) delay(delayMs)
+            while (overlay.isPointerVisible() || isSpeaking || isListening || isBusy) {
+                delay(250L)
+            }
+            if (settings.autoMinimizeAfterReply) {
+                overlay.closeCard(notify = true)
+            }
+        }
+    }
+
     private fun handleUserQuestion(prompt: String) {
         if (isBusy) return
         hideDebounceJob?.cancel()
+        autoMinimizeJob?.cancel()
         isBusy = true
         isSpeaking = false
         voice.stopSpeaking(restoreVolume = false)
@@ -470,10 +503,12 @@ class PipAccessibilityService : AccessibilityService() {
                                 onDone = {
                                     isSpeaking = false
                                     overlay.updateState(BubbleState.IDLE, null)
+                                    scheduleAutoMinimizeIfEnabled(350L)
                                 }
                             )
                         } else {
                             overlay.updateState(BubbleState.IDLE, null)
+                            scheduleAutoMinimizeIfEnabled(3500L)
                         }
                     },
                     onFailure = { error ->
@@ -525,6 +560,7 @@ class PipAccessibilityService : AccessibilityService() {
     }
 
     private fun resetSession(clearGame: Boolean) {
+        autoMinimizeJob?.cancel()
         voice.stopSpeaking()
         isSpeaking = false
         chatHistory.clear()

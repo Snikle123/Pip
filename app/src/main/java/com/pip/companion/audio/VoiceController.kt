@@ -169,7 +169,6 @@ class VoiceController(private val context: Context) {
             if (ttsReady) {
                 tts?.language = Locale.US
                 tts?.setSpeechRate(1.05f)
-                // Route Pip's voice over the Accessibility stream so lowering STREAM_MUSIC doesn't mute Pip
                 val speechAttrs = AudioAttributes.Builder()
                     .setUsage(AudioAttributes.USAGE_ASSISTANCE_ACCESSIBILITY)
                     .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
@@ -325,6 +324,7 @@ class VoiceController(private val context: Context) {
                 return@post
             }
 
+            ensureAccessibilityStreamAudible()
             engageAudioDucking()
             val utteranceId = UUID.randomUUID().toString()
 
@@ -349,7 +349,12 @@ class VoiceController(private val context: Context) {
                 }
             })
 
-            tts?.speak(cleanText, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
+            val params = Bundle().apply {
+                putString(TextToSpeech.Engine.KEY_PARAM_STREAM, AudioManager.STREAM_ACCESSIBILITY.toString())
+                putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 1.0f)
+            }
+
+            tts?.speak(cleanText, TextToSpeech.QUEUE_FLUSH, params, utteranceId)
         }
     }
 
@@ -365,8 +370,19 @@ class VoiceController(private val context: Context) {
         }
     }
 
+    private fun ensureAccessibilityStreamAudible() {
+        try {
+            val maxA11y = audioManager.getStreamMaxVolume(AudioManager.STREAM_ACCESSIBILITY)
+            val curA11y = audioManager.getStreamVolume(AudioManager.STREAM_ACCESSIBILITY)
+            val minDesired = (maxA11y * 0.75f).roundToInt().coerceAtLeast(1)
+            if (maxA11y > 0 && curA11y < minDesired) {
+                audioManager.setStreamVolume(AudioManager.STREAM_ACCESSIBILITY, minDesired, 0)
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
     private fun engageAudioDucking() {
-        // 1. Standard transient audio focus ducking for compliant apps
         if (focusRequest == null) {
             val attrs = AudioAttributes.Builder()
                 .setUsage(AudioAttributes.USAGE_ASSISTANCE_ACCESSIBILITY)
@@ -382,7 +398,6 @@ class VoiceController(private val context: Context) {
             audioManager.requestAudioFocus(req)
         }
 
-        // 2. Direct STREAM_MUSIC volume lowering for emulators (RetroArch/OpenSL/AAudio)
         if (!duckVolumeEnabled) return
         try {
             val currentVol = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
@@ -417,7 +432,6 @@ class VoiceController(private val context: Context) {
         if (original != null && ducked != null) {
             try {
                 val nowVol = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
-                // Only restore if user didn't manually change volume while Pip was talking
                 if (nowVol == ducked) {
                     audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, original, 0)
                 }
