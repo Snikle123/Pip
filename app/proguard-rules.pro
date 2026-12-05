@@ -1,0 +1,2 @@
+-keep class com.pip.companion.shizuku.** { *; }
+-keep class rikka.shizuku.** { *; }

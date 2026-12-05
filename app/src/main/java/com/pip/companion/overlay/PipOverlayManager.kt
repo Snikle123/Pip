@@ -1,0 +1,701 @@
+package com.pip.companion.overlay
+
+import android.animation.ValueAnimator
+import android.content.Context
+import android.graphics.Color
+import android.graphics.PixelFormat
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.os.Handler
+import android.os.Looper
+import android.text.InputType
+import android.view.Gravity
+import android.view.MotionEvent
+import android.view.View
+import android.view.ViewGroup
+import android.view.WindowManager
+import android.view.inputmethod.EditorInfo
+import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import com.pip.companion.model.BubbleState
+import com.pip.companion.model.ChatMessage
+import kotlin.math.abs
+
+class PipOverlayManager(
+    private val context: Context,
+    private val windowManager: WindowManager,
+    private val onAskSubmitted: (String) -> Unit,
+    private val onMicClicked: () -> Unit,
+    private val onToggleVoice: () -> Unit,
+    private val onToggleWalkthrough: () -> Unit,
+    private val onResetChat: () -> Unit,
+    private val onGameOverride: (String) -> Unit,
+    private val onPositionChanged: (bucket: String, x: Int, y: Int) -> Unit,
+    private val onReplayPointer: (Float, Float, String?) -> Unit
+) {
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val density = context.resources.displayMetrics.density
+    private fun dp(value: Int): Int = (value * density).toInt()
+
+    private var bubbleView: FrameLayout? = null
+    private var bubbleParams: WindowManager.LayoutParams? = null
+    private var bubbleRingDrawable: GradientDrawable? = null
+    private var bubbleIconText: TextView? = null
+    private var pulseAnimator: ValueAnimator? = null
+
+    private var cardView: FrameLayout? = null
+    private var cardParams: WindowManager.LayoutParams? = null
+    private var titleTextView: TextView? = null
+    private var gameEditRow: LinearLayout? = null
+    private var gameEditInput: EditText? = null
+    private var modePillView: TextView? = null
+    private var voiceToggleView: TextView? = null
+    private var statusBannerView: TextView? = null
+    private var messagesContainer: LinearLayout? = null
+    private var messagesScroll: ScrollView? = null
+    private var promptInput: EditText? = null
+    private var micButton: TextView? = null
+
+    private var pointerView: PointerOverlayView? = null
+
+    private var currentState: BubbleState = BubbleState.IDLE
+    private var currentGameTitle: String? = null
+    private var currentVoiceEnabled: Boolean = true
+    private var currentWalkthroughMode: Boolean = false
+    private var isBubbleShown = false
+    private var isCardShown = false
+
+    private val dimRunnable = Runnable {
+        if (currentState == BubbleState.IDLE && !isCardShown) {
+            bubbleView?.animate()?.alpha(0.32f)?.setDuration(400L)?.start()
+        }
+    }
+
+    fun currentOrientationBucket(): String {
+        val bounds = windowManager.currentWindowMetrics.bounds
+        val w = bounds.width().toFloat()
+        val h = bounds.height().toFloat()
+        val ratio = maxOf(w, h) / minOf(w, h).coerceAtLeast(1f)
+        return when {
+            ratio < 1.32f -> "unfolded"
+            w > h -> "landscape"
+            else -> "portrait"
+        }
+    }
+
+    fun showBubble(savedPosition: Pair<Int, Int>?) {
+        mainHandler.post {
+            if (isBubbleShown) {
+                savedPosition?.let { moveBubbleTo(it.first, it.second) }
+                return@post
+            }
+
+            val bounds = windowManager.currentWindowMetrics.bounds
+            val size = dp(54)
+            val defaultX = bounds.width() - size - dp(12)
+            val defaultY = dp(84)
+            val startX = (savedPosition?.first ?: defaultX).coerceIn(0, (bounds.width() - size).coerceAtLeast(0))
+            val startY = (savedPosition?.second ?: defaultY).coerceIn(0, (bounds.height() - size).coerceAtLeast(0))
+
+            val ring = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.parseColor("#E6161D2F"))
+                setStroke(dp(3), Color.parseColor("#38BDF8"))
+            }
+            bubbleRingDrawable = ring
+
+            val icon = TextView(context).apply {
+                text = "•••"
+                setTextColor(Color.WHITE)
+                textSize = 15f
+                typeface = Typeface.DEFAULT_BOLD
+                gravity = Gravity.CENTER
+            }
+            bubbleIconText = icon
+
+            val container = FrameLayout(context).apply {
+                background = ring
+                elevation = dp(6).toFloat()
+                addView(icon, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+            }
+
+            val params = WindowManager.LayoutParams(
+                size,
+                size,
+                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                PixelFormat.TRANSLUCENT
+            ).apply {
+                gravity = Gravity.TOP or Gravity.START
+                x = startX
+                y = startY
+            }
+
+            setupBubbleTouch(container, params)
+
+            try {
+                windowManager.addView(container, params)
+                bubbleView = container
+                bubbleParams = params
+                isBubbleShown = true
+                updateBubbleVisuals()
+                scheduleAutoDim()
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    fun hideBubble() {
+        mainHandler.post {
+            closeCard()
+            removePointer()
+            mainHandler.removeCallbacks(dimRunnable)
+            pulseAnimator?.cancel()
+            bubbleView?.let {
+                try {
+                    windowManager.removeView(it)
+                } catch (_: Throwable) {
+                }
+            }
+            bubbleView = null
+            bubbleParams = null
+            isBubbleShown = false
+        }
+    }
+
+    fun applySavedPosition(savedPosition: Pair<Int, Int>?) {
+        mainHandler.post {
+            val params = bubbleParams ?: return@post
+            val view = bubbleView ?: return@post
+            val bounds = windowManager.currentWindowMetrics.bounds
+            val size = params.width
+            val x = (savedPosition?.first ?: (bounds.width() - size - dp(12))).coerceIn(0, (bounds.width() - size).coerceAtLeast(0))
+            val y = (savedPosition?.second ?: dp(84)).coerceIn(0, (bounds.height() - size).coerceAtLeast(0))
+            params.x = x
+            params.y = y
+            try {
+                windowManager.updateViewLayout(view, params)
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    private fun moveBubbleTo(x: Int, y: Int) {
+        val params = bubbleParams ?: return
+        val view = bubbleView ?: return
+        val bounds = windowManager.currentWindowMetrics.bounds
+        params.x = x.coerceIn(0, (bounds.width() - params.width).coerceAtLeast(0))
+        params.y = y.coerceIn(0, (bounds.height() - params.height).coerceAtLeast(0))
+        try {
+            windowManager.updateViewLayout(view, params)
+        } catch (_: Throwable) {
+        }
+    }
+
+    fun setOverlaysVisibleForCapture(visible: Boolean) {
+        val vis = if (visible) View.VISIBLE else View.INVISIBLE
+        bubbleView?.visibility = vis
+        cardView?.visibility = vis
+    }
+
+    fun openCard(messages: List<ChatMessage>, gameTitle: String?, voiceEnabled: Boolean, walkthroughMode: Boolean) {
+        mainHandler.post {
+            currentGameTitle = gameTitle
+            currentVoiceEnabled = voiceEnabled
+            currentWalkthroughMode = walkthroughMode
+
+            if (isCardShown) {
+                refreshCardHeader()
+                renderMessages(messages)
+                return@post
+            }
+
+            wakeBubble()
+            val bounds = windowManager.currentWindowMetrics.bounds
+            val cardWidth = minOf((bounds.width() * 0.90f).toInt(), dp(430))
+            val cardMaxHeight = minOf((bounds.height() * 0.62f).toInt(), dp(500))
+
+            val root = FrameLayout(context)
+            val cardBg = GradientDrawable().apply {
+                setColor(Color.parseColor("#EE141B2D"))
+                cornerRadius = dp(20).toFloat()
+                setStroke(dp(1), Color.parseColor("#334155"))
+            }
+
+            val column = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                background = cardBg
+                setPadding(dp(14), dp(12), dp(14), dp(12))
+            }
+
+            // Header Row
+            val headerRow = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+
+            val title = TextView(context).apply {
+                setTextColor(Color.WHITE)
+                textSize = 15f
+                typeface = Typeface.DEFAULT_BOLD
+                maxLines = 1
+                setOnClickListener { toggleGameEditRow() }
+            }
+            titleTextView = title
+
+            val modePill = makeHeaderPill("").apply {
+                setOnClickListener { onToggleWalkthrough() }
+            }
+            modePillView = modePill
+
+            val voiceBtn = makeHeaderPill("").apply {
+                setOnClickListener { onToggleVoice() }
+            }
+            voiceToggleView = voiceBtn
+
+            val resetBtn = makeHeaderPill("↺").apply {
+                setOnClickListener { onResetChat() }
+            }
+
+            val closeBtn = makeHeaderPill("✕").apply {
+                setOnClickListener { closeCard() }
+            }
+
+            headerRow.addView(title, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            headerRow.addView(modePill)
+            headerRow.addView(voiceBtn)
+            headerRow.addView(resetBtn)
+            headerRow.addView(closeBtn)
+            column.addView(headerRow)
+
+            // Inline manual game title override row (hidden by default)
+            val editRow = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                visibility = View.GONE
+                setPadding(0, dp(8), 0, dp(4))
+            }
+            val editInput = EditText(context).apply {
+                hint = "Set game title manually..."
+                setHintTextColor(Color.parseColor("#94A3B8"))
+                setTextColor(Color.WHITE)
+                textSize = 13f
+                isSingleLine = true
+                background = makeInputBackground()
+                setPadding(dp(10), dp(6), dp(10), dp(6))
+            }
+            val saveGameBtn = makeActionButton("Save", "#38BDF8", "#0F172A").apply {
+                setOnClickListener {
+                    val value = editInput.text.toString().trim()
+                    if (value.isNotEmpty()) onGameOverride(value)
+                    editRow.visibility = View.GONE
+                }
+            }
+            editRow.addView(editInput, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(8)
+            })
+            editRow.addView(saveGameBtn)
+            gameEditRow = editRow
+            gameEditInput = editInput
+            column.addView(editRow)
+
+            // Live status banner (Listening / Thinking / Speaking)
+            val statusView = TextView(context).apply {
+                setTextColor(Color.parseColor("#38BDF8"))
+                textSize = 12f
+                visibility = View.GONE
+                setPadding(0, dp(6), 0, dp(4))
+            }
+            statusBannerView = statusView
+            column.addView(statusView)
+
+            // Messages Scroll Area
+            val msgContainer = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(0, dp(8), 0, dp(8))
+            }
+            messagesContainer = msgContainer
+
+            val scroll = ScrollView(context).apply {
+                isVerticalScrollBarEnabled = true
+                addView(msgContainer, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+            }
+            messagesScroll = scroll
+            column.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+
+            // Input Row
+            val inputRow = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, dp(8), 0, 0)
+            }
+
+            val micBtn = makeActionButton("🎤", "#1E293B", "#FFFFFF").apply {
+                setOnClickListener { onMicClicked() }
+            }
+            micButton = micBtn
+
+            val input = EditText(context).apply {
+                hint = "Ask Pip anything..."
+                setHintTextColor(Color.parseColor("#94A3B8"))
+                setTextColor(Color.WHITE)
+                textSize = 14f
+                inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+                imeOptions = EditorInfo.IME_ACTION_SEND
+                maxLines = 2
+                background = makeInputBackground()
+                setPadding(dp(12), dp(8), dp(12), dp(8))
+                setOnEditorActionListener { _, actionId, _ ->
+                    if (actionId == EditorInfo.IME_ACTION_SEND) {
+                        submitPromptText()
+                        true
+                    } else false
+                }
+            }
+            promptInput = input
+
+            val sendBtn = makeActionButton("Send", "#FBBF24", "#0F172A").apply {
+                setOnClickListener { submitPromptText() }
+            }
+
+            inputRow.addView(micBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(40)).apply {
+                marginEnd = dp(6)
+            })
+            inputRow.addView(input, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(6)
+            })
+            inputRow.addView(sendBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(40)))
+            column.addView(inputRow)
+
+            root.addView(column, FrameLayout.LayoutParams(cardWidth, cardMaxHeight))
+
+            val params = WindowManager.LayoutParams(
+                cardWidth,
+                cardMaxHeight,
+                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                PixelFormat.TRANSLUCENT
+            ).apply {
+                gravity = Gravity.CENTER
+                softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+            }
+
+            try {
+                windowManager.addView(root, params)
+                cardView = root
+                cardParams = params
+                isCardShown = true
+                refreshCardHeader()
+                renderMessages(messages)
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    fun closeCard() {
+        mainHandler.post {
+            cardView?.let {
+                try {
+                    windowManager.removeView(it)
+                } catch (_: Throwable) {
+                }
+            }
+            cardView = null
+            cardParams = null
+            isCardShown = false
+            scheduleAutoDim()
+        }
+    }
+
+    fun isCardOpen(): Boolean = isCardShown
+
+    fun updateState(state: BubbleState, statusMessage: String? = null) {
+        mainHandler.post {
+            currentState = state
+            updateBubbleVisuals()
+            statusBannerView?.apply {
+                if (statusMessage.isNullOrBlank()) {
+                    visibility = View.GONE
+                } else {
+                    text = statusMessage
+                    visibility = View.VISIBLE
+                }
+            }
+            micButton?.text = if (state == BubbleState.LISTENING) "⏹" else "🎤"
+            if (state == BubbleState.IDLE) scheduleAutoDim() else wakeBubble()
+        }
+    }
+
+    fun updateMeta(gameTitle: String?, voiceEnabled: Boolean, walkthroughMode: Boolean) {
+        mainHandler.post {
+            currentGameTitle = gameTitle
+            currentVoiceEnabled = voiceEnabled
+            currentWalkthroughMode = walkthroughMode
+            refreshCardHeader()
+        }
+    }
+
+    fun renderMessages(messages: List<ChatMessage>) {
+        mainHandler.post {
+            val container = messagesContainer ?: return@post
+            container.removeAllViews()
+
+            if (messages.isEmpty()) {
+                val gameLabel = currentGameTitle ?: "your game"
+                val intro = TextView(context).apply {
+                    text = "Ask Pip about $gameLabel: tips, puzzles, where to go next, or how to beat a boss.\n\nTap 🎤 to ask out loud, or tap the title above to change the game name."
+                    setTextColor(Color.parseColor("#CBD5E1"))
+                    textSize = 13.5f
+                    setPadding(dp(4), dp(4), dp(4), dp(4))
+                }
+                container.addView(intro)
+                return@post
+            }
+
+            messages.forEach { msg ->
+                val wrapper = LinearLayout(context).apply {
+                    orientation = LinearLayout.VERTICAL
+                    gravity = if (msg.isUser) Gravity.END else Gravity.START
+                    setPadding(0, dp(4), 0, dp(4))
+                }
+
+                val bubbleBg = GradientDrawable().apply {
+                    setColor(Color.parseColor(if (msg.isUser) "#1E3A5F" else "#1E293B"))
+                    cornerRadius = dp(14).toFloat()
+                }
+
+                val tv = TextView(context).apply {
+                    text = msg.text
+                    setTextColor(Color.WHITE)
+                    textSize = 13.5f
+                    background = bubbleBg
+                    setPadding(dp(12), dp(8), dp(12), dp(8))
+                }
+                wrapper.addView(tv)
+
+                if (!msg.isUser && msg.pointerX != null && msg.pointerY != null) {
+                    val replayChip = TextView(context).apply {
+                        text = "◎ Highlight spot${msg.pointerLabel?.let { ": $it" } ?: ""}"
+                        setTextColor(Color.parseColor("#FDE047"))
+                        textSize = 12f
+                        setPadding(dp(6), dp(4), dp(6), dp(2))
+                        setOnClickListener {
+                            onReplayPointer(msg.pointerX, msg.pointerY, msg.pointerLabel)
+                        }
+                    }
+                    wrapper.addView(replayChip)
+                }
+
+                container.addView(wrapper)
+            }
+
+            messagesScroll?.post { messagesScroll?.fullScroll(View.FOCUS_DOWN) }
+        }
+    }
+
+    fun showPointer(x: Float, y: Float, label: String?) {
+        mainHandler.post {
+            removePointer()
+            val pv = PointerOverlayView(context, x, y, label) {
+                removePointer()
+            }
+            val params = WindowManager.LayoutParams(
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                PixelFormat.TRANSLUCENT
+            )
+            try {
+                windowManager.addView(pv, params)
+                pointerView = pv
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    fun removePointer() {
+        mainHandler.post {
+            pointerView?.let {
+                try {
+                    windowManager.removeView(it)
+                } catch (_: Throwable) {
+                }
+            }
+            pointerView = null
+        }
+    }
+
+    private fun submitPromptText() {
+        val text = promptInput?.text?.toString()?.trim().orEmpty()
+        if (text.isNotEmpty()) {
+            promptInput?.setText("")
+            onAskSubmitted(text)
+        }
+    }
+
+    private fun toggleGameEditRow() {
+        val row = gameEditRow ?: return
+        if (row.visibility == View.VISIBLE) {
+            row.visibility = View.GONE
+        } else {
+            gameEditInput?.setText(currentGameTitle.orEmpty())
+            row.visibility = View.VISIBLE
+        }
+    }
+
+    private fun refreshCardHeader() {
+        val title = currentGameTitle?.takeIf { it.isNotBlank() } ?: "Pip"
+        titleTextView?.text = "● $title ✎"
+        modePillView?.text = if (currentWalkthroughMode) "Guide" else "Hint"
+        voiceToggleView?.text = if (currentVoiceEnabled) "🔊" else "🔇"
+    }
+
+    private fun makeHeaderPill(label: String): TextView {
+        val bg = GradientDrawable().apply {
+            setColor(Color.parseColor("#243047"))
+            cornerRadius = dp(10).toFloat()
+        }
+        return TextView(context).apply {
+            text = label
+            setTextColor(Color.parseColor("#E2E8F0"))
+            textSize = 12f
+            typeface = Typeface.DEFAULT_BOLD
+            background = bg
+            gravity = Gravity.CENTER
+            setPadding(dp(8), dp(4), dp(8), dp(4))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                marginStart = dp(5)
+            }
+        }
+    }
+
+    private fun makeActionButton(label: String, bgHex: String, textHex: String): TextView {
+        val bg = GradientDrawable().apply {
+            setColor(Color.parseColor(bgHex))
+            cornerRadius = dp(12).toFloat()
+        }
+        return TextView(context).apply {
+            text = label
+            setTextColor(Color.parseColor(textHex))
+            textSize = 13.5f
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            background = bg
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+        }
+    }
+
+    private fun makeInputBackground(): GradientDrawable = GradientDrawable().apply {
+        setColor(Color.parseColor("#1E293B"))
+        cornerRadius = dp(12).toFloat()
+        setStroke(dp(1), Color.parseColor("#334155"))
+    }
+
+    private fun setupBubbleTouch(view: View, params: WindowManager.LayoutParams) {
+        var initialX = 0
+        var initialY = 0
+        var touchX = 0f
+        var touchY = 0f
+        var moved = false
+
+        view.setOnTouchListener { _, event ->
+            when (event.action) {
+                MotionEvent.ACTION_DOWN -> {
+                    wakeBubble()
+                    initialX = params.x
+                    initialY = params.y
+                    touchX = event.rawX
+                    touchY = event.rawY
+                    moved = false
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = (event.rawX - touchX).toInt()
+                    val dy = (event.rawY - touchY).toInt()
+                    if (abs(dx) > dp(6) || abs(dy) > dp(6)) moved = true
+                    val bounds = windowManager.currentWindowMetrics.bounds
+                    params.x = (initialX + dx).coerceIn(0, (bounds.width() - params.width).coerceAtLeast(0))
+                    params.y = (initialY + dy).coerceIn(0, (bounds.height() - params.height).coerceAtLeast(0))
+                    try {
+                        windowManager.updateViewLayout(view, params)
+                    } catch (_: Throwable) {
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP -> {
+                    if (!moved) {
+                        if (isCardShown) closeCard() else onBubbleTapCallback?.invoke()
+                    } else {
+                        // Snap to nearest horizontal screen edge
+                        val bounds = windowManager.currentWindowMetrics.bounds
+                        val maxX = (bounds.width() - params.width).coerceAtLeast(0)
+                        params.x = if (params.x + params.width / 2 < bounds.width() / 2) dp(8) else (maxX - dp(8)).coerceAtLeast(0)
+                        try {
+                            windowManager.updateViewLayout(view, params)
+                        } catch (_: Throwable) {
+                        }
+                        onPositionChanged(currentOrientationBucket(), params.x, params.y)
+                        scheduleAutoDim()
+                    }
+                    true
+                }
+                else -> false
+            }
+        }
+    }
+
+    var onBubbleTapCallback: (() -> Unit)? = null
+
+    private fun wakeBubble() {
+        mainHandler.removeCallbacks(dimRunnable)
+        bubbleView?.animate()?.alpha(1f)?.setDuration(150L)?.start()
+    }
+
+    private fun scheduleAutoDim() {
+        mainHandler.removeCallbacks(dimRunnable)
+        mainHandler.postDelayed(dimRunnable, 5000L)
+    }
+
+    private fun updateBubbleVisuals() {
+        val ring = bubbleRingDrawable ?: return
+        pulseAnimator?.cancel()
+
+        val (strokeColor, symbol, shouldPulse) = when (currentState) {
+            BubbleState.IDLE -> Triple("#38BDF8", "•••", false)
+            BubbleState.LISTENING -> Triple("#22C55E", "🎤", true)
+            BubbleState.THINKING -> Triple("#FBBF24", "✦", true)
+            BubbleState.SPEAKING -> Triple("#A855F7", "🔊", true)
+        }
+
+        ring.setStroke(dp(3), Color.parseColor(strokeColor))
+        bubbleIconText?.text = symbol
+        bubbleView?.scaleX = 1f
+        bubbleView?.scaleY = 1f
+
+        if (shouldPulse) {
+            pulseAnimator = ValueAnimator.ofFloat(1f, 1.12f).apply {
+                duration = 650L
+                repeatMode = ValueAnimator.REVERSE
+                repeatCount = ValueAnimator.INFINITE
+                addUpdateListener { anim ->
+                    val s = anim.animatedValue as Float
+                    bubbleView?.scaleX = s
+                    bubbleView?.scaleY = s
+                }
+                start()
+            }
+        }
+    }
+}

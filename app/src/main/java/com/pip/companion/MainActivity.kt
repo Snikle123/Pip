@@ -1,0 +1,554 @@
+package com.pip.companion
+
+import android.Manifest
+import android.content.Intent
+import android.content.pm.ApplicationInfo
+import android.content.pm.PackageManager
+import android.os.Bundle
+import android.provider.Settings
+import android.widget.Toast
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Bolt
+import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Gamepad
+import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Security
+import androidx.compose.material.icons.rounded.TouchApp
+import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material.icons.rounded.VisibilityOff
+import androidx.compose.material.icons.rounded.Warning
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CheckboxDefaults
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
+import androidx.compose.material3.Text
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
+import com.pip.companion.data.DEFAULT_EMULATOR_PACKAGES
+import com.pip.companion.data.PipPreferences
+import com.pip.companion.data.PipSettings
+import com.pip.companion.model.AvailableModels
+import com.pip.companion.model.HotkeyPreset
+import com.pip.companion.service.PipAccessibilityService
+import com.pip.companion.shizuku.ShizukuManager
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import rikka.shizuku.Shizuku
+
+data class InstalledAppItem(
+    val label: String,
+    val packageName: String,
+    val isKnownEmulator: Boolean
+)
+
+class MainActivity : ComponentActivity() {
+
+    private lateinit var prefs: PipPreferences
+    private lateinit var shizuku: ShizukuManager
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        prefs = PipPreferences(applicationContext)
+        shizuku = ShizukuManager(applicationContext)
+
+        val darkScheme = darkColorScheme(
+            primary = Color(0xFF38BDF8),
+            secondary = Color(0xFFFBBF24),
+            background = Color(0xFF0F1420),
+            surface = Color(0xFF172033),
+            onPrimary = Color(0xFF0F172A),
+            onBackground = Color(0xFFF8FAFC),
+            onSurface = Color(0xFFF8FAFC)
+        )
+
+        setContent {
+            MaterialTheme(colorScheme = darkScheme) {
+                PipDashboardScreen(prefs = prefs, shizuku = shizuku)
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun PipDashboardScreen(
+    prefs: PipPreferences,
+    shizuku: ShizukuManager
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val settings by prefs.settingsFlow.collectAsState(initial = PipSettings())
+    val accessibilityOn by PipAccessibilityService.isRunning.collectAsState()
+
+    var micGranted by remember {
+        mutableStateOf(
+            ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        )
+    }
+    var shizukuAvailable by remember { mutableStateOf(shizuku.isShizukuAvailable()) }
+    var shizukuGranted by remember { mutableStateOf(shizuku.hasPermission()) }
+
+    val micLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        micGranted = granted
+    }
+
+    DisposableEffect(Unit) {
+        val listener = Shizuku.OnRequestPermissionResultListener { _, grantResult ->
+            shizukuGranted = (grantResult == PackageManager.PERMISSION_GRANTED)
+            shizukuAvailable = shizuku.isShizukuAvailable()
+        }
+        try {
+            Shizuku.addRequestPermissionResultListener(listener)
+        } catch (_: Throwable) {
+        }
+        onDispose {
+            try {
+                Shizuku.removeRequestPermissionResultListener(listener)
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    var apiKeyDraft by remember(settings.apiKey) { mutableStateOf(settings.apiKey) }
+    var showApiKey by remember { mutableStateOf(false) }
+    var customModelDraft by remember(settings.modelId) { mutableStateOf(settings.modelId) }
+    var appSearch by remember { mutableStateOf("") }
+    var installedApps by remember { mutableStateOf<List<InstalledAppItem>>(emptyList()) }
+
+    LaunchedEffect(Unit) {
+        installedApps = withContext(Dispatchers.IO) {
+            val pm = context.packageManager
+            pm.getInstalledApplications(PackageManager.GET_META_DATA)
+                .filter { app ->
+                    val isSystem = (app.flags and ApplicationInfo.FLAG_SYSTEM) != 0
+                    !isSystem || app.packageName in DEFAULT_EMULATOR_PACKAGES
+                }
+                .map { app ->
+                    InstalledAppItem(
+                        label = pm.getApplicationLabel(app).toString(),
+                        packageName = app.packageName,
+                        isKnownEmulator = app.packageName in DEFAULT_EMULATOR_PACKAGES
+                    )
+                }
+                .sortedWith(compareByDescending<InstalledAppItem> { it.isKnownEmulator }.thenBy { it.label.lowercase() })
+        }
+    }
+
+    val filteredApps = remember(installedApps, appSearch, settings.watchedPackages) {
+        val q = appSearch.trim().lowercase()
+        installedApps.filter {
+            q.isEmpty() || it.label.lowercase().contains(q) || it.packageName.lowercase().contains(q)
+        }.sortedWith(
+            compareByDescending<InstalledAppItem> { it.packageName in settings.watchedPackages }
+                .thenByDescending { it.isKnownEmulator }
+                .thenBy { it.label.lowercase() }
+        )
+    }
+
+    LazyColumn(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color(0xFF0F1420))
+            .statusBarsPadding()
+            .padding(horizontal = 16.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        item {
+            Spacer(Modifier.height(8.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(
+                        modifier = Modifier
+                            .size(44.dp)
+                            .clip(CircleShape)
+                            .background(Color(0xFF38BDF8)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text("•••", color = Color(0xFF0F172A), fontWeight = FontWeight.ExtraBold, fontSize = 16.sp)
+                    }
+                    Spacer(Modifier.width(12.dp))
+                    Column {
+                        Text("Pip", color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold)
+                        Text("AI Gaming Overlay Companion", color = Color(0xFF94A3B8), fontSize = 13.sp)
+                    }
+                }
+
+                if (accessibilityOn) {
+                    Button(
+                        onClick = { PipAccessibilityService.activeInstance?.openPipOverlayNow() },
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFFBBF24), contentColor = Color(0xFF0F172A)),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Text("Test Pip", fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+        }
+
+        // 1. Permissions & Service Status Card
+        item {
+            SectionCard(title = "Permissions & Engine", icon = Icons.Rounded.Security) {
+                StatusActionRow(
+                    title = "Accessibility Service",
+                    subtitle = if (accessibilityOn) "Active — prompt-free screenshots & hotkeys ready" else "Required for screen vision, auto-show, and hotkeys",
+                    ok = accessibilityOn,
+                    actionLabel = if (accessibilityOn) "Settings" else "Enable",
+                    onClick = {
+                        context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                    }
+                )
+                Spacer(Modifier.height(10.dp))
+                StatusActionRow(
+                    title = "Microphone",
+                    subtitle = if (micGranted) "Ready for Push-to-Talk voice questions" else "Needed to ask Pip out loud mid-game",
+                    ok = micGranted,
+                    actionLabel = if (micGranted) "Granted" else "Allow",
+                    onClick = { micLauncher.launch(Manifest.permission.RECORD_AUDIO) }
+                )
+                Spacer(Modifier.height(10.dp))
+                StatusActionRow(
+                    title = "Shizuku (ROM Auto-Detect)",
+                    subtitle = when {
+                        shizukuGranted -> "Connected — reads exact ROM names from /Android/data"
+                        shizukuAvailable -> "Shizuku running — tap Authorize to link"
+                        else -> "Optional — start Shizuku for exact ROM filename hints"
+                    },
+                    ok = shizukuGranted,
+                    actionLabel = if (shizukuGranted) "Auto-Grant" else "Authorize",
+                    onClick = {
+                        shizukuAvailable = shizuku.isShizukuAvailable()
+                        if (shizukuGranted) {
+                            scope.launch {
+                                val ok = shizuku.grantBasicPermissions()
+                                micGranted = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+                                Toast.makeText(context, if (ok) "Permissions granted via Shizuku!" else "Shizuku grant failed", Toast.LENGTH_SHORT).show()
+                            }
+                        } else if (shizukuAvailable) {
+                            shizuku.requestPermission()
+                        } else {
+                            Toast.makeText(context, "Start Shizuku first, then tap Authorize.", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                )
+            }
+        }
+
+        // 2. Gemini API & Model Picker Card
+        item {
+            SectionCard(title = "Gemini Brain", icon = Icons.Rounded.Bolt) {
+                OutlinedTextField(
+                    value = apiKeyDraft,
+                    onValueChange = {
+                        apiKeyDraft = it
+                        scope.launch { prefs.setApiKey(it) }
+                    },
+                    label = { Text("Gemini API Key") },
+                    placeholder = { Text("Paste key from aistudio.google.com") },
+                    singleLine = true,
+                    visualTransformation = if (showApiKey) VisualTransformation.None else PasswordVisualTransformation(),
+                    trailingIcon = {
+                        IconButton(onClick = { showApiKey = !showApiKey }) {
+                            Icon(
+                                imageVector = if (showApiKey) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                contentDescription = "Toggle key visibility"
+                            )
+                        }
+                    },
+                    colors = textFieldColors(),
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                Spacer(Modifier.height(12.dp))
+                Text("Model", color = Color(0xFFCBD5E1), fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                Spacer(Modifier.height(6.dp))
+
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    AvailableModels.presets.forEach { option ->
+                        val selected = settings.modelId == option.id
+                        FilterChip(
+                            selected = selected,
+                            onClick = {
+                                customModelDraft = option.id
+                                scope.launch { prefs.setModelId(option.id) }
+                            },
+                            label = { Text(option.label, fontSize = 12.sp) },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = Color(0xFF38BDF8),
+                                selectedLabelColor = Color(0xFF0F172A)
+                            )
+                        )
+                    }
+                }
+
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(
+                    value = customModelDraft,
+                    onValueChange = {
+                        customModelDraft = it
+                        scope.launch { prefs.setModelId(it) }
+                    },
+                    label = { Text("Active Model Endpoint ID") },
+                    singleLine = true,
+                    colors = textFieldColors(),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+        }
+
+        // 3. Controls & Behavior Card
+        item {
+            SectionCard(title = "Voice, Hints & Controller Hotkey", icon = Icons.Rounded.Gamepad) {
+                ToggleRow(
+                    title = "Speak Replies Aloud (with Audio Ducking)",
+                    subtitle = "Lowers emulator audio while Pip listens or talks",
+                    checked = settings.voiceEnabled,
+                    onCheckedChange = { scope.launch { prefs.setVoiceEnabled(it) } }
+                )
+                ToggleRow(
+                    title = "Full Walkthrough Mode by Default",
+                    subtitle = "Off = spoiler-free gentle hints • On = step-by-step guide",
+                    checked = settings.walkthroughMode,
+                    onCheckedChange = { scope.launch { prefs.setWalkthroughMode(it) } }
+                )
+                ToggleRow(
+                    title = "Use Shizuku for Exact ROM Detection",
+                    subtitle = "Checks recent saves & RetroArch history automatically",
+                    checked = settings.shizukuEnabled,
+                    onCheckedChange = { scope.launch { prefs.setShizukuEnabled(it) } }
+                )
+                ToggleRow(
+                    title = "Always Show Floating Bubble",
+                    subtitle = "Keep Pip visible everywhere (otherwise only in watched apps)",
+                    checked = settings.alwaysShowBubble,
+                    onCheckedChange = { scope.launch { prefs.setAlwaysShowBubble(it) } }
+                )
+
+                Spacer(Modifier.height(10.dp))
+                Text("Controller Voice Hotkey", color = Color(0xFFCBD5E1), fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                Spacer(Modifier.height(6.dp))
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    HotkeyPreset.entries.forEach { preset ->
+                        FilterChip(
+                            selected = settings.hotkeyPreset == preset,
+                            onClick = { scope.launch { prefs.setHotkeyPreset(preset) } },
+                            label = { Text(preset.label, fontSize = 12.sp) },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = Color(0xFFFBBF24),
+                                selectedLabelColor = Color(0xFF0F172A)
+                            )
+                        )
+                    }
+                }
+            }
+        }
+
+        // 4. Watched Emulators & Games Header
+        item {
+            SectionCard(title = "Auto-Show In Emulators & Games", icon = Icons.Rounded.TouchApp) {
+                OutlinedTextField(
+                    value = appSearch,
+                    onValueChange = { appSearch = it },
+                    placeholder = { Text("Search installed emulators or games...") },
+                    leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
+                    singleLine = true,
+                    colors = textFieldColors(),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    "${settings.watchedPackages.size} apps checked — Pip auto-appears when you launch them.",
+                    color = Color(0xFF94A3B8),
+                    fontSize = 12.sp
+                )
+            }
+        }
+
+        items(filteredApps.take(60), key = { it.packageName }) { app ->
+            val checked = app.packageName in settings.watchedPackages
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(Color(0xFF172033))
+                    .clickable { scope.launch { prefs.toggleWatchedPackage(app.packageName) } }
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Checkbox(
+                    checked = checked,
+                    onCheckedChange = { scope.launch { prefs.toggleWatchedPackage(app.packageName) } },
+                    colors = CheckboxDefaults.colors(checkedColor = Color(0xFF38BDF8), checkmarkColor = Color(0xFF0F172A))
+                )
+                Spacer(Modifier.width(8.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(app.label, color = Color.White, fontWeight = FontWeight.Medium, fontSize = 14.sp)
+                    Text(app.packageName, color = Color(0xFF64748B), fontSize = 11.sp)
+                }
+            }
+        }
+
+        item { Spacer(Modifier.height(28.dp)) }
+    }
+}
+
+@Composable
+private fun SectionCard(
+    title: String,
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    content: @Composable () -> Unit
+) {
+    Card(
+        colors = CardDefaults.cardColors(containerColor = Color(0xFF172033)),
+        shape = RoundedCornerShape(18.dp),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(modifier = Modifier.padding(16.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(icon, contentDescription = null, tint = Color(0xFF38BDF8), modifier = Modifier.size(20.dp))
+                Spacer(Modifier.width(8.dp))
+                Text(title, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+            }
+            Spacer(Modifier.height(12.dp))
+            content()
+        }
+    }
+}
+
+@Composable
+private fun StatusActionRow(
+    title: String,
+    subtitle: String,
+    ok: Boolean,
+    actionLabel: String,
+    onClick: () -> Unit
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(
+            imageVector = if (ok) Icons.Rounded.CheckCircle else Icons.Rounded.Warning,
+            contentDescription = null,
+            tint = if (ok) Color(0xFF22C55E) else Color(0xFFFBBF24),
+            modifier = Modifier.size(22.dp)
+        )
+        Spacer(Modifier.width(10.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(title, color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+            Text(subtitle, color = Color(0xFF94A3B8), fontSize = 12.sp)
+        }
+        Spacer(Modifier.width(8.dp))
+        OutlinedButton(
+            onClick = onClick,
+            shape = RoundedCornerShape(10.dp)
+        ) {
+            Text(actionLabel, fontSize = 12.sp)
+        }
+    }
+}
+
+@Composable
+private fun ToggleRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(title, color = Color.White, fontWeight = FontWeight.Medium, fontSize = 14.sp)
+            Text(subtitle, color = Color(0xFF94A3B8), fontSize = 12.sp)
+        }
+        Spacer(Modifier.width(8.dp))
+        Switch(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+            colors = SwitchDefaults.colors(
+                checkedThumbColor = Color(0xFF0F172A),
+                checkedTrackColor = Color(0xFF38BDF8)
+            )
+        )
+    }
+}
+
+@Composable
+private fun textFieldColors() = OutlinedTextFieldDefaults.colors(
+    focusedBorderColor = Color(0xFF38BDF8),
+    unfocusedBorderColor = Color(0xFF334155),
+    focusedTextColor = Color.White,
+    unfocusedTextColor = Color.White,
+    focusedLabelColor = Color(0xFF38BDF8),
+    unfocusedLabelColor = Color(0xFF94A3B8)
+)

@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">Pip</string>
+    <string name="accessibility_service_label">Pip Gaming Companion</string>
+    <string name="accessibility_service_description">Lets Pip detect your active emulator, listen for controller hotkeys, and take prompt-free screenshots when you ask for gaming help.</string>
+</resources>
