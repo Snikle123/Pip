@@ -49,6 +49,7 @@ data class ChatMessage(
     val pointerX: Float? = null,
     val pointerY: Float? = null,
     val pointerLabel: String? = null,
+    val pointers: List<PointerSpot> = emptyList(),
     val timestamp: Long = System.currentTimeMillis()
 )
 
@@ -58,5 +59,6 @@ data class GeminiResult(
     val pointerX: Float? = null,
     val pointerY: Float? = null,
     val pointerLabel: String? = null,
+    val pointers: List<PointerSpot> = emptyList(),,
     val pointers: List<PointerSpot> = emptyList()
 )
