@@ -57,5 +57,6 @@ data class GeminiResult(
     val detectedGame: String? = null,
     val pointerX: Float? = null,
     val pointerY: Float? = null,
-    val pointerLabel: String? = null
+    val pointerLabel: String? = null,
+    val pointers: List<PointerSpot> = emptyList()
 )

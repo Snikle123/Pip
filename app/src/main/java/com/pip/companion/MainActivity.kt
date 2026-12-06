@@ -372,7 +372,7 @@ private fun PipDashboardScreen(
                     )
                     Spacer(Modifier.width(12.dp))
                     Column {
-                        Text("Pip v1.3.8", color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold)
+                        Text("Pip v1.3.9", color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold)
                         Text("AI Gaming Overlay Companion", color = Color(0xFF94A3B8), fontSize = 13.sp)
                     }
                 }

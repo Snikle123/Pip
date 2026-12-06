@@ -32,6 +32,8 @@ import android.widget.TextView
 import com.pip.companion.R
 import com.pip.companion.model.BubbleState
 import com.pip.companion.model.ChatMessage
+import com.pip.companion.model.PointerSpot
+import com.pip.companion.model.effectivePointers
 import kotlin.math.abs
 
 class PipOverlayManager(
@@ -44,8 +46,8 @@ class PipOverlayManager(
     private val onResetChat: () -> Unit,
     private val onGameOverride: (String) -> Unit,
     private val onPositionChanged: (bucket: String, x: Int, y: Int) -> Unit,
-    private val onReplayPointer: (Float, Float, String?) -> Unit,
-    private val onRepeatSpeech: (String) -> Unit,
+    private val onReplayPointers: (List<PointerSpot>) -> Unit,
+    private val onRepeatReply: (ChatMessage) -> Unit,
     private val onCardClosed: () -> Unit
 ) {
 
@@ -85,8 +87,8 @@ class PipOverlayManager(
     private var promptInput: EditText? = null
     private var micButton: TextView? = null
 
-    private var pointerHostView: FrameLayout? = null
-    private var pointerPulseAnimator: ValueAnimator? = null
+    private val pointerHostViews = mutableListOf<FrameLayout>()
+    private val pointerPulseAnimators = mutableListOf<ValueAnimator>()
     private var isPeekingForPointer = false
     private var restoreCardAfterPointer = true
     private var onPointerFinishedCallback: (() -> Unit)? = null
@@ -391,7 +393,7 @@ class PipOverlayManager(
             gameEditInput = editInput
             column.addView(editRow)
 
-            // Live status banner (shown only for Listening / Speaking / errors; hidden during Thinking)
+            // Live status banner
             val statusView = TextView(context).apply {
                 setTextColor(Color.parseColor("#38BDF8"))
                 textSize = 12f
@@ -611,7 +613,7 @@ class PipOverlayManager(
 
     fun isCardOpen(): Boolean = isCardShown
 
-    fun isPointerVisible(): Boolean = pointerHostView != null
+    fun isPointerVisible(): Boolean = pointerHostViews.isNotEmpty()
 
     fun updateState(state: BubbleState, statusMessage: String? = null) {
         runOnMain {
@@ -620,7 +622,6 @@ class PipOverlayManager(
             updateBubbleVisuals()
             updateCardThinkingGlow(state == BubbleState.THINKING)
 
-            // Hide top statusBannerView during THINKING so only the prominent in-chat thinking card shows
             statusBannerView?.apply {
                 if (statusMessage.isNullOrBlank() || state == BubbleState.THINKING) {
                     visibility = View.GONE
@@ -692,7 +693,9 @@ class PipOverlayManager(
             wrapper.addView(tv)
 
             if (!msg.isUser) {
-                val actionsRow = LinearLayout(context).apply {
+                val spots = msg.effectivePointers()
+
+                val primaryRow = LinearLayout(context).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
                     setPadding(dp(4), dp(4), dp(4), dp(2))
@@ -703,29 +706,73 @@ class PipOverlayManager(
                     setTextColor(Color.parseColor("#7DD3FC"))
                     textSize = 12f
                     setPadding(0, dp(2), dp(12), dp(2))
-                    setOnClickListener { onRepeatSpeech(msg.text) }
+                    setOnClickListener { onRepeatReply(msg) }
                 }
-                actionsRow.addView(repeatChip)
+                primaryRow.addView(repeatChip)
 
-                if (msg.pointerX != null && msg.pointerY != null) {
+                if (spots.size == 1) {
+                    val single = spots[0]
                     val replayChip = TextView(context).apply {
-                        text = "◎ Highlight spot${msg.pointerLabel?.let { ": $it" } ?: ""}"
+                        text = "◎ Highlight spot${single.label?.let { ": $it" } ?: ""}"
                         setTextColor(Color.parseColor("#FDE047"))
                         textSize = 12f
                         maxLines = 1
                         ellipsize = TextUtils.TruncateAt.END
                         setPadding(0, dp(2), 0, dp(2))
-                        setOnClickListener {
-                            onReplayPointer(msg.pointerX, msg.pointerY, msg.pointerLabel)
-                        }
+                        setOnClickListener { onReplayPointers(listOf(single)) }
                     }
-                    actionsRow.addView(
+                    primaryRow.addView(
                         replayChip,
                         LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
                     )
+                } else if (spots.size > 1) {
+                    val allChip = TextView(context).apply {
+                        text = "◎ Highlight all (${spots.size})"
+                        setTextColor(Color.parseColor("#FDE047"))
+                        textSize = 12f
+                        typeface = Typeface.DEFAULT_BOLD
+                        setPadding(0, dp(2), 0, dp(2))
+                        setOnClickListener { onReplayPointers(spots) }
+                    }
+                    primaryRow.addView(allChip)
                 }
 
-                wrapper.addView(actionsRow)
+                wrapper.addView(primaryRow)
+
+                // Individual item highlight chips when multiple items were detected
+                if (spots.size > 1) {
+                    val spotsRow = LinearLayout(context).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        setPadding(dp(4), dp(2), dp(4), dp(2))
+                    }
+                    spots.forEachIndexed { idx, spot ->
+                        val label = spot.label ?: "Spot ${idx + 1}"
+                        val itemChip = TextView(context).apply {
+                            text = "◎ $label"
+                            setTextColor(Color.parseColor("#E2E8F0"))
+                            textSize = 11.5f
+                            maxLines = 1
+                            ellipsize = TextUtils.TruncateAt.END
+                            background = GradientDrawable().apply {
+                                setColor(Color.parseColor("#1B263B"))
+                                cornerRadius = dp(8).toFloat()
+                            }
+                            setPadding(dp(7), dp(3), dp(7), dp(3))
+                            setOnClickListener { onReplayPointers(listOf(spot)) }
+                        }
+                        spotsRow.addView(
+                            itemChip,
+                            LinearLayout.LayoutParams(
+                                ViewGroup.LayoutParams.WRAP_CONTENT,
+                                ViewGroup.LayoutParams.WRAP_CONTENT
+                            ).apply {
+                                marginEnd = dp(6)
+                            }
+                        )
+                    }
+                    wrapper.addView(spotsRow)
+                }
             }
 
             container.addView(wrapper)
@@ -842,8 +889,27 @@ class PipOverlayManager(
         restoreCardOnDismiss: Boolean = true,
         onFinished: (() -> Unit)? = null
     ) {
+        showPointers(
+            spots = listOf(PointerSpot(x, y, label)),
+            autoPeekCard = autoPeekCard,
+            restoreCardOnDismiss = restoreCardOnDismiss,
+            onFinished = onFinished
+        )
+    }
+
+    fun showPointers(
+        spots: List<PointerSpot>,
+        autoPeekCard: Boolean = true,
+        restoreCardOnDismiss: Boolean = true,
+        onFinished: (() -> Unit)? = null
+    ) {
         runOnMain {
             removePointerNow()
+            if (spots.isEmpty()) {
+                onFinished?.invoke()
+                return@runOnMain
+            }
+
             onPointerFinishedCallback = onFinished
             restoreCardAfterPointer = restoreCardOnDismiss
 
@@ -856,106 +922,129 @@ class PipOverlayManager(
             val screenW = bounds.width().coerceAtLeast(1)
             val screenH = bounds.height().coerceAtLeast(1)
 
-            val boxSize = dp(170)
-            val targetX = (screenW * x).toInt()
-            val targetY = (screenH * y).toInt()
-            val winX = (targetX - boxSize / 2).coerceIn(0, (screenW - boxSize).coerceAtLeast(0))
-            val winY = (targetY - boxSize / 2).coerceIn(0, (screenH - boxSize).coerceAtLeast(0))
+            val isMulti = spots.size > 1
+            val boxSize = if (isMulti) dp(148) else dp(170)
+            val outerDiameter = if (isMulti) dp(92) else dp(112)
+            val innerDiameter = if (isMulti) dp(60) else dp(74)
 
-            val host = FrameLayout(context).apply {
-                elevation = dp(10).toFloat()
-                setOnClickListener { removePointerNow() }
-            }
-
-            val outerGlowDrawable = GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(Color.parseColor("#3338BDF8"))
-                setStroke(dp(5), Color.parseColor("#38BDF8"))
-            }
-            val outerGlowView = View(context).apply {
-                background = outerGlowDrawable
-            }
-            host.addView(
-                outerGlowView,
-                FrameLayout.LayoutParams(dp(112), dp(112), Gravity.CENTER)
+            // Distinct color pairs (outer glow, inner ring) so multiple targets stand apart cleanly
+            val ringPalettes = listOf(
+                "#38BDF8" to "#FDE047",
+                "#34D399" to "#A7F3D0",
+                "#F472B6" to "#FDE047",
+                "#FB923C" to "#FED7AA"
             )
 
-            val innerRingDrawable = GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(Color.parseColor("#44FDE047"))
-                setStroke(dp(4), Color.parseColor("#FDE047"))
-            }
-            val innerRingView = View(context).apply {
-                background = innerRingDrawable
-            }
-            host.addView(
-                innerRingView,
-                FrameLayout.LayoutParams(dp(74), dp(74), Gravity.CENTER)
-            )
+            var addedAny = false
+            spots.take(4).forEachIndexed { idx, spot ->
+                val (outerHex, innerHex) = ringPalettes[idx % ringPalettes.size]
+                val targetX = (screenW * spot.x).toInt()
+                val targetY = (screenH * spot.y).toInt()
+                val winX = (targetX - boxSize / 2).coerceIn(0, (screenW - boxSize).coerceAtLeast(0))
+                val winY = (targetY - boxSize / 2).coerceIn(0, (screenH - boxSize).coerceAtLeast(0))
 
-            if (!label.isNullOrBlank()) {
-                val pillBg = GradientDrawable().apply {
-                    setColor(Color.parseColor("#F20F172A"))
-                    cornerRadius = dp(12).toFloat()
-                    setStroke(dp(2), Color.parseColor("#FDE047"))
+                val host = FrameLayout(context).apply {
+                    elevation = dp(10).toFloat()
+                    setOnClickListener { removePointerNow() }
                 }
-                val labelView = TextView(context).apply {
-                    text = label
-                    setTextColor(Color.WHITE)
-                    textSize = 12.5f
-                    typeface = Typeface.DEFAULT_BOLD
-                    maxLines = 1
-                    ellipsize = TextUtils.TruncateAt.END
-                    background = pillBg
-                    setPadding(dp(10), dp(4), dp(10), dp(4))
+
+                val outerGlowDrawable = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(Color.parseColor("#2E" + outerHex.removePrefix("#")))
+                    setStroke(dp(4), Color.parseColor(outerHex))
                 }
-                val pillGravity = if (winY > dp(36)) {
-                    Gravity.TOP or Gravity.CENTER_HORIZONTAL
-                } else {
-                    Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+                val outerGlowView = View(context).apply {
+                    background = outerGlowDrawable
                 }
                 host.addView(
-                    labelView,
-                    FrameLayout.LayoutParams(
-                        ViewGroup.LayoutParams.WRAP_CONTENT,
-                        ViewGroup.LayoutParams.WRAP_CONTENT,
-                        pillGravity
-                    )
+                    outerGlowView,
+                    FrameLayout.LayoutParams(outerDiameter, outerDiameter, Gravity.CENTER)
                 )
-            }
 
-            val params = WindowManager.LayoutParams(
-                boxSize,
-                boxSize,
-                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
-                PixelFormat.TRANSLUCENT
-            ).apply {
-                gravity = Gravity.TOP or Gravity.START
-                this.x = winX
-                this.y = winY
-            }
+                val innerRingDrawable = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(Color.parseColor("#3B" + innerHex.removePrefix("#")))
+                    setStroke(dp(3), Color.parseColor(innerHex))
+                }
+                val innerRingView = View(context).apply {
+                    background = innerRingDrawable
+                }
+                host.addView(
+                    innerRingView,
+                    FrameLayout.LayoutParams(innerDiameter, innerDiameter, Gravity.CENTER)
+                )
 
-            try {
-                windowManager.addView(host, params)
-                pointerHostView = host
-
-                pointerPulseAnimator = ValueAnimator.ofFloat(0.90f, 1.14f).apply {
-                    duration = 600L
-                    repeatMode = ValueAnimator.REVERSE
-                    repeatCount = ValueAnimator.INFINITE
-                    addUpdateListener { anim ->
-                        val s = anim.animatedValue as Float
-                        outerGlowView.scaleX = s
-                        outerGlowView.scaleY = s
+                if (!spot.label.isNullOrBlank()) {
+                    val pillBg = GradientDrawable().apply {
+                        setColor(Color.parseColor("#F20F172A"))
+                        cornerRadius = dp(11).toFloat()
+                        setStroke(dp(2), Color.parseColor(innerHex))
                     }
-                    start()
+                    val labelView = TextView(context).apply {
+                        text = spot.label
+                        setTextColor(Color.WHITE)
+                        textSize = if (isMulti) 11.5f else 12.5f
+                        typeface = Typeface.DEFAULT_BOLD
+                        maxLines = 1
+                        ellipsize = TextUtils.TruncateAt.END
+                        background = pillBg
+                        setPadding(dp(8), dp(3), dp(8), dp(3))
+                    }
+                    val placeAtBottom = (isMulti && idx % 2 == 1 && winY + boxSize < screenH - dp(36)) || winY <= dp(36)
+                    val pillGravity = if (placeAtBottom) {
+                        Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+                    } else {
+                        Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                    }
+                    host.addView(
+                        labelView,
+                        FrameLayout.LayoutParams(
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                            pillGravity
+                        )
+                    )
                 }
 
+                val params = WindowManager.LayoutParams(
+                    boxSize,
+                    boxSize,
+                    WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                        WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                    PixelFormat.TRANSLUCENT
+                ).apply {
+                    gravity = Gravity.TOP or Gravity.START
+                    this.x = winX
+                    this.y = winY
+                }
+
+                try {
+                    windowManager.addView(host, params)
+                    pointerHostViews.add(host)
+                    addedAny = true
+
+                    val anim = ValueAnimator.ofFloat(0.90f, 1.14f).apply {
+                        duration = 600L
+                        startDelay = (idx * 120L)
+                        repeatMode = ValueAnimator.REVERSE
+                        repeatCount = ValueAnimator.INFINITE
+                        addUpdateListener { a ->
+                            val s = a.animatedValue as Float
+                            outerGlowView.scaleX = s
+                            outerGlowView.scaleY = s
+                        }
+                        start()
+                    }
+                    pointerPulseAnimators.add(anim)
+                } catch (_: Throwable) {
+                }
+            }
+
+            if (addedAny) {
                 mainHandler.removeCallbacks(pointerDismissRunnable)
-                mainHandler.postDelayed(pointerDismissRunnable, 5000L)
-            } catch (_: Throwable) {
+                mainHandler.postDelayed(pointerDismissRunnable, 5500L)
+            } else {
                 if (isPeekingForPointer) {
                     isPeekingForPointer = false
                     setCardPeekHidden(false)
@@ -973,17 +1062,17 @@ class PipOverlayManager(
 
     private fun removePointerNow() {
         mainHandler.removeCallbacks(pointerDismissRunnable)
-        pointerPulseAnimator?.cancel()
-        pointerPulseAnimator = null
+        pointerPulseAnimators.forEach { it.cancel() }
+        pointerPulseAnimators.clear()
 
-        val hadPointer = pointerHostView != null
-        pointerHostView?.let {
+        val hadPointer = pointerHostViews.isNotEmpty()
+        pointerHostViews.forEach { host ->
             try {
-                windowManager.removeView(it)
+                windowManager.removeView(host)
             } catch (_: Throwable) {
             }
         }
-        pointerHostView = null
+        pointerHostViews.clear()
 
         if (isPeekingForPointer) {
             isPeekingForPointer = false

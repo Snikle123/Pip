@@ -4,6 +4,7 @@ import android.graphics.Bitmap
 import android.util.Base64
 import com.pip.companion.model.ChatMessage
 import com.pip.companion.model.GeminiResult
+import com.pip.companion.model.PointerSpot
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
@@ -253,17 +254,16 @@ class GeminiClient {
             REQUIRED METADATA TAGS (put on their own line at the very top of your reply; they are stripped before speaking):
             1. ONLY if the screenshot shows an actual video game (never for Android home screens, settings menus, or the Pip companion app itself), include:
                [GAME:Exact Game Title]
-            2. Whenever your answer refers to ANY visible door, switch, item, NPC, enemy, HUD element, menu option, or path/destination on screen (including questions like "Where should I go?" or "What do I do here?"), ALWAYS include ONE normalized screen coordinate tag where x and y are decimals between 0.00 and 1.00 (0,0 = top-left; 1,1 = bottom-right):
-               [POINT:0.50,0.50|Short Label]
+            2. Whenever your answer refers to ONE OR MORE visible items, choices, bonuses, doors, switches, NPCs, enemies, HUD elements, menu options, or destinations on screen, include a separate normalized screen coordinate tag on its own line for EACH item mentioned (up to 4 items), where x and y are decimals between 0.00 and 1.00 (0,0 = top-left; 1,1 = bottom-right):
+               [POINT:0.25,0.50|First Item]
+               [POINT:0.50,0.50|Second Item]
         """.trimIndent()
     }
 
     private fun parseStructuredTags(raw: String): GeminiResult {
         var cleaned = raw
         var detectedGame: String? = null
-        var pointX: Float? = null
-        var pointY: Float? = null
-        var pointLabel: String? = null
+        val spots = mutableListOf<PointerSpot>()
 
         val gameRegex = Regex("\\[GAME:([^\\]]+)\\]")
         gameRegex.find(cleaned)?.let { match ->
@@ -272,23 +272,31 @@ class GeminiClient {
         }
 
         val pointRegex = Regex("\\[POINT:\\s*([0-9]*\\.?[0-9]+)\\s*,\\s*([0-9]*\\.?[0-9]+)(?:\\|([^\\]]*))?\\]")
-        pointRegex.find(cleaned)?.let { match ->
+        val matches = pointRegex.findAll(cleaned).toList()
+        for (match in matches) {
             val x = match.groupValues[1].toFloatOrNull()
             val y = match.groupValues[2].toFloatOrNull()
-            if (x != null && y != null) {
-                pointX = x.coerceIn(0.05f, 0.95f)
-                pointY = y.coerceIn(0.05f, 0.95f)
-                pointLabel = match.groupValues.getOrNull(3)?.trim()?.takeIf { it.isNotBlank() }
+            if (x != null && y != null && spots.size < 4) {
+                val label = match.groupValues.getOrNull(3)?.trim()?.takeIf { it.isNotBlank() }
+                spots.add(
+                    PointerSpot(
+                        x = x.coerceIn(0.05f, 0.95f),
+                        y = y.coerceIn(0.05f, 0.95f),
+                        label = label
+                    )
+                )
             }
             cleaned = cleaned.replace(match.value, "")
         }
 
+        val first = spots.firstOrNull()
         return GeminiResult(
             replyText = cleaned.trim(),
             detectedGame = detectedGame,
-            pointerX = pointX,
-            pointerY = pointY,
-            pointerLabel = pointLabel
+            pointerX = first?.x,
+            pointerY = first?.y,
+            pointerLabel = first?.label,
+            pointers = spots
         )
     }
 

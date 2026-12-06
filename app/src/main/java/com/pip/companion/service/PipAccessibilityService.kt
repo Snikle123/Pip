@@ -17,6 +17,7 @@ import com.pip.companion.data.PipSettings
 import com.pip.companion.model.BubbleState
 import com.pip.companion.model.ChatMessage
 import com.pip.companion.model.HotkeyPreset
+import com.pip.companion.model.effectivePointers
 import com.pip.companion.overlay.PipOverlayManager
 import com.pip.companion.shizuku.ShizukuManager
 import kotlinx.coroutines.CompletableDeferred
@@ -127,29 +128,37 @@ class PipAccessibilityService : AccessibilityService() {
             onPositionChanged = { bucket, x, y ->
                 scope.launch { prefs.saveBubblePosition(bucket, x, y) }
             },
-            onReplayPointer = { x, y, label ->
+            onReplayPointers = { spots ->
                 autoMinimizeJob?.cancel()
-                overlay.showPointer(
-                    x = x,
-                    y = y,
-                    label = label,
+                overlay.showPointers(
+                    spots = spots,
                     autoPeekCard = true,
                     restoreCardOnDismiss = true
                 )
             },
-            onRepeatSpeech = { textToSpeak ->
+            onRepeatReply = { msg ->
                 if (!isListening && !isBusy) {
                     autoMinimizeJob?.cancel()
-                    voice.stopSpeaking(restoreVolume = false)
-                    isSpeaking = true
-                    voice.speak(
-                        text = textToSpeak,
-                        onStart = { overlay.updateState(BubbleState.SPEAKING, "Speaking...") },
-                        onDone = {
-                            isSpeaking = false
-                            overlay.updateState(BubbleState.IDLE, null)
-                        }
-                    )
+                    val spots = msg.effectivePointers()
+                    if (spots.isNotEmpty()) {
+                        overlay.showPointers(
+                            spots = spots,
+                            autoPeekCard = settings.autoPeekPointer,
+                            restoreCardOnDismiss = true
+                        )
+                    }
+                    if (settings.voiceEnabled) {
+                        voice.stopSpeaking(restoreVolume = false)
+                        isSpeaking = true
+                        voice.speak(
+                            text = msg.text,
+                            onStart = { overlay.updateState(BubbleState.SPEAKING, "Speaking...") },
+                            onDone = {
+                                isSpeaking = false
+                                overlay.updateState(BubbleState.IDLE, null)
+                            }
+                        )
+                    }
                 }
             },
             onCardClosed = {
@@ -203,7 +212,6 @@ class PipAccessibilityService : AccessibilityService() {
                 currentWindowHint = titleHint
             }
             if (activeSessionPkg != null && activeSessionPkg != resolvedPkg && !isSpeaking && !isListening && !isBusy) {
-                // Clear stale detected game title when moving to a different watched app, without wiping chat or speech
                 detectedGameTitle = null
                 overlay.updateMeta(detectedGameTitle, settings.voiceEnabled, settings.walkthroughMode)
             }
@@ -491,22 +499,22 @@ class PipAccessibilityService : AccessibilityService() {
                             overlay.updateMeta(detectedGameTitle, settings.voiceEnabled, settings.walkthroughMode)
                         }
 
+                        val spots = reply.effectivePointers()
                         chatHistory.add(
                             ChatMessage(
                                 isUser = false,
                                 text = reply.replyText,
                                 pointerX = reply.pointerX,
                                 pointerY = reply.pointerY,
-                                pointerLabel = reply.pointerLabel
+                                pointerLabel = reply.pointerLabel,
+                                pointers = spots
                             )
                         )
                         overlay.renderMessages(chatHistory)
 
-                        if (reply.pointerX != null && reply.pointerY != null) {
-                            overlay.showPointer(
-                                x = reply.pointerX,
-                                y = reply.pointerY,
-                                label = reply.pointerLabel,
+                        if (spots.isNotEmpty()) {
+                            overlay.showPointers(
+                                spots = spots,
                                 autoPeekCard = settings.autoPeekPointer,
                                 restoreCardOnDismiss = !settings.autoMinimizeAfterReply
                             )
