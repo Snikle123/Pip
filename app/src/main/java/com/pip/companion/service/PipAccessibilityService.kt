@@ -134,11 +134,7 @@ class PipAccessibilityService : AccessibilityService() {
                     y = y,
                     label = label,
                     autoPeekCard = true,
-                    onFinished = {
-                        if (settings.autoMinimizeAfterReply && !isSpeaking && !isListening && !isBusy) {
-                            overlay.closeCard(notify = true)
-                        }
-                    }
+                    restoreCardOnDismiss = true
                 )
             },
             onCardClosed = {
@@ -420,7 +416,7 @@ class PipAccessibilityService : AccessibilityService() {
         autoMinimizeJob = scope.launch {
             if (delayMs > 0L) delay(delayMs)
             while (overlay.isPointerVisible() || isSpeaking || isListening || isBusy) {
-                delay(250L)
+                delay(200L)
             }
             if (settings.autoMinimizeAfterReply) {
                 overlay.closeCard(notify = true)
@@ -491,7 +487,8 @@ class PipAccessibilityService : AccessibilityService() {
                                 x = reply.pointerX,
                                 y = reply.pointerY,
                                 label = reply.pointerLabel,
-                                autoPeekCard = settings.autoPeekPointer
+                                autoPeekCard = settings.autoPeekPointer,
+                                restoreCardOnDismiss = !settings.autoMinimizeAfterReply
                             )
                         }
 
@@ -503,7 +500,7 @@ class PipAccessibilityService : AccessibilityService() {
                                 onDone = {
                                     isSpeaking = false
                                     overlay.updateState(BubbleState.IDLE, null)
-                                    scheduleAutoMinimizeIfEnabled(350L)
+                                    scheduleAutoMinimizeIfEnabled(300L)
                                 }
                             )
                         } else {

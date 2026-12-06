@@ -48,6 +48,14 @@ class PipOverlayManager(
     private val density = context.resources.displayMetrics.density
     private fun dp(value: Int): Int = (value * density).toInt()
 
+    private fun runOnMain(block: () -> Unit) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            block()
+        } else {
+            mainHandler.post(block)
+        }
+    }
+
     private var bubbleView: FrameLayout? = null
     private var bubbleParams: WindowManager.LayoutParams? = null
     private var bubbleRingDrawable: GradientDrawable? = null
@@ -75,9 +83,10 @@ class PipOverlayManager(
     private var pointerHostView: FrameLayout? = null
     private var pointerPulseAnimator: ValueAnimator? = null
     private var isPeekingForPointer = false
+    private var restoreCardAfterPointer = true
     private var onPointerFinishedCallback: (() -> Unit)? = null
     private val pointerDismissRunnable = Runnable {
-        removePointer()
+        removePointerNow()
     }
 
     private var currentState: BubbleState = BubbleState.IDLE
@@ -108,10 +117,10 @@ class PipOverlayManager(
     }
 
     fun showBubble(savedPosition: Pair<Int, Int>?) {
-        mainHandler.post {
+        runOnMain {
             if (isBubbleShown) {
                 savedPosition?.let { moveBubbleTo(it.first, it.second) }
-                return@post
+                return@runOnMain
             }
 
             val bounds = windowManager.currentWindowMetrics.bounds
@@ -171,9 +180,9 @@ class PipOverlayManager(
     }
 
     fun hideBubble() {
-        mainHandler.post {
-            closeCard(notify = false)
-            removePointer()
+        runOnMain {
+            closeCardNow(notify = false)
+            removePointerNow()
             mainHandler.removeCallbacks(dimRunnable)
             pulseAnimator?.cancel()
             bubbleView?.let {
@@ -189,9 +198,9 @@ class PipOverlayManager(
     }
 
     fun applySavedPosition(savedPosition: Pair<Int, Int>?) {
-        mainHandler.post {
-            val params = bubbleParams ?: return@post
-            val view = bubbleView ?: return@post
+        runOnMain {
+            val params = bubbleParams ?: return@runOnMain
+            val view = bubbleView ?: return@runOnMain
             val bounds = windowManager.currentWindowMetrics.bounds
             val size = params.width
             val x = (savedPosition?.first ?: (bounds.width() - size - dp(12))).coerceIn(0, (bounds.width() - size).coerceAtLeast(0))
@@ -218,10 +227,12 @@ class PipOverlayManager(
     }
 
     fun setOverlaysVisibleForCapture(visible: Boolean) {
-        val vis = if (visible) View.VISIBLE else View.INVISIBLE
-        bubbleView?.visibility = vis
-        if (!isPeekingForPointer) {
-            cardView?.visibility = vis
+        runOnMain {
+            val vis = if (visible) View.VISIBLE else View.INVISIBLE
+            bubbleView?.visibility = vis
+            if (!isPeekingForPointer) {
+                cardView?.visibility = vis
+            }
         }
     }
 
@@ -242,7 +253,7 @@ class PipOverlayManager(
     }
 
     fun openCard(messages: List<ChatMessage>, gameTitle: String?, voiceEnabled: Boolean, walkthroughMode: Boolean) {
-        mainHandler.post {
+        runOnMain {
             currentGameTitle = gameTitle
             currentVoiceEnabled = voiceEnabled
             currentWalkthroughMode = walkthroughMode
@@ -250,12 +261,13 @@ class PipOverlayManager(
 
             if (isCardShown) {
                 if (isPeekingForPointer) {
-                    removePointer()
+                    restoreCardAfterPointer = true
+                    removePointerNow()
                 }
                 setCardPeekHidden(false)
                 refreshCardHeader()
-                renderMessages(lastMessages)
-                return@post
+                renderMessagesNow(lastMessages)
+                return@runOnMain
             }
 
             wakeBubble()
@@ -314,7 +326,7 @@ class PipOverlayManager(
             }
 
             val closeBtn = makeHeaderPill("✕").apply {
-                setOnClickListener { closeCard(notify = true) }
+                setOnClickListener { closeCardNow(notify = true) }
             }
 
             headerRow.addView(title, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
@@ -521,7 +533,7 @@ class PipOverlayManager(
                 isCardShown = true
                 lastImeOpenState = false
                 refreshCardHeader()
-                renderMessages(lastMessages)
+                renderMessagesNow(lastMessages)
                 updateCardThinkingGlow(currentState == BubbleState.THINKING)
             } catch (_: Throwable) {
             }
@@ -529,41 +541,43 @@ class PipOverlayManager(
     }
 
     fun closeCard(notify: Boolean = true) {
-        mainHandler.post {
-            val wasOpen = isCardShown
-            isPeekingForPointer = false
-            onPointerFinishedCallback = null
-            cardBorderAnimator?.cancel()
-            cardBorderAnimator = null
-            thinkingRowAnimator?.cancel()
-            thinkingRowAnimator = null
+        runOnMain { closeCardNow(notify) }
+    }
 
-            cardView?.let { view ->
-                cardLayoutListener?.let { listener ->
-                    if (view.viewTreeObserver.isAlive) {
-                        view.viewTreeObserver.removeOnGlobalLayoutListener(listener)
-                    }
-                }
-                try {
-                    val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
-                    imm.hideSoftInputFromWindow(view.windowToken, 0)
-                } catch (_: Throwable) {
-                }
-                try {
-                    windowManager.removeView(view)
-                } catch (_: Throwable) {
+    private fun closeCardNow(notify: Boolean) {
+        val wasOpen = isCardShown
+        isPeekingForPointer = false
+        onPointerFinishedCallback = null
+        cardBorderAnimator?.cancel()
+        cardBorderAnimator = null
+        thinkingRowAnimator?.cancel()
+        thinkingRowAnimator = null
+
+        cardView?.let { view ->
+            cardLayoutListener?.let { listener ->
+                if (view.viewTreeObserver.isAlive) {
+                    view.viewTreeObserver.removeOnGlobalLayoutListener(listener)
                 }
             }
-            cardView = null
-            cardColumn = null
-            cardBgDrawable = null
-            cardLayoutListener = null
-            cardParams = null
-            isCardShown = false
-            lastImeOpenState = false
-            scheduleAutoDim()
-            if (notify && wasOpen) onCardClosed()
+            try {
+                val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
+                imm.hideSoftInputFromWindow(view.windowToken, 0)
+            } catch (_: Throwable) {
+            }
+            try {
+                windowManager.removeView(view)
+            } catch (_: Throwable) {
+            }
         }
+        cardView = null
+        cardColumn = null
+        cardBgDrawable = null
+        cardLayoutListener = null
+        cardParams = null
+        isCardShown = false
+        lastImeOpenState = false
+        scheduleAutoDim()
+        if (notify && wasOpen) onCardClosed()
     }
 
     fun isCardOpen(): Boolean = isCardShown
@@ -571,7 +585,7 @@ class PipOverlayManager(
     fun isPointerVisible(): Boolean = pointerHostView != null
 
     fun updateState(state: BubbleState, statusMessage: String? = null) {
-        mainHandler.post {
+        runOnMain {
             val prevState = currentState
             currentState = state
             updateBubbleVisuals()
@@ -588,7 +602,7 @@ class PipOverlayManager(
             micButton?.text = if (state == BubbleState.LISTENING) "⏹" else "🎤"
 
             if ((prevState == BubbleState.THINKING) != (state == BubbleState.THINKING)) {
-                renderMessages(lastMessages)
+                renderMessagesNow(lastMessages)
             }
 
             if (state == BubbleState.IDLE) scheduleAutoDim() else wakeBubble()
@@ -596,7 +610,7 @@ class PipOverlayManager(
     }
 
     fun updateMeta(gameTitle: String?, voiceEnabled: Boolean, walkthroughMode: Boolean) {
-        mainHandler.post {
+        runOnMain {
             currentGameTitle = gameTitle
             currentVoiceEnabled = voiceEnabled
             currentWalkthroughMode = walkthroughMode
@@ -605,97 +619,99 @@ class PipOverlayManager(
     }
 
     fun renderMessages(messages: List<ChatMessage>) {
-        mainHandler.post {
-            lastMessages = messages.toList()
-            val container = messagesContainer ?: return@post
-            thinkingRowAnimator?.cancel()
-            thinkingRowAnimator = null
-            container.removeAllViews()
+        runOnMain { renderMessagesNow(messages) }
+    }
 
-            if (messages.isEmpty() && currentState != BubbleState.THINKING) {
-                val gameLabel = currentGameTitle ?: "your game"
-                val intro = TextView(context).apply {
-                    text = "Ask Pip about $gameLabel: tips, puzzles, where to go next, or how to beat a boss.\n\nTap 🎤 to ask out loud, or tap ✎ above to set the game name."
-                    setTextColor(Color.parseColor("#CBD5E1"))
-                    textSize = 13.5f
-                    setPadding(dp(4), dp(4), dp(4), dp(4))
-                }
-                container.addView(intro)
-                return@post
+    private fun renderMessagesNow(messages: List<ChatMessage>) {
+        lastMessages = messages.toList()
+        val container = messagesContainer ?: return
+        thinkingRowAnimator?.cancel()
+        thinkingRowAnimator = null
+        container.removeAllViews()
+
+        if (messages.isEmpty() && currentState != BubbleState.THINKING) {
+            val gameLabel = currentGameTitle ?: "your game"
+            val intro = TextView(context).apply {
+                text = "Ask Pip about $gameLabel: tips, puzzles, where to go next, or how to beat a boss.\n\nTap 🎤 to ask out loud, or tap ✎ above to set the game name."
+                setTextColor(Color.parseColor("#CBD5E1"))
+                textSize = 13.5f
+                setPadding(dp(4), dp(4), dp(4), dp(4))
             }
-
-            messages.forEach { msg ->
-                val wrapper = LinearLayout(context).apply {
-                    orientation = LinearLayout.VERTICAL
-                    gravity = if (msg.isUser) Gravity.END else Gravity.START
-                    setPadding(0, dp(4), 0, dp(4))
-                }
-
-                val bubbleBg = GradientDrawable().apply {
-                    setColor(Color.parseColor(if (msg.isUser) "#1E3A5F" else "#1E293B"))
-                    cornerRadius = dp(14).toFloat()
-                }
-
-                val tv = TextView(context).apply {
-                    text = msg.text
-                    setTextColor(Color.WHITE)
-                    textSize = 13.5f
-                    background = bubbleBg
-                    setPadding(dp(12), dp(8), dp(12), dp(8))
-                }
-                wrapper.addView(tv)
-
-                if (!msg.isUser && msg.pointerX != null && msg.pointerY != null) {
-                    val replayChip = TextView(context).apply {
-                        text = "◎ Highlight spot${msg.pointerLabel?.let { ": $it" } ?: ""}"
-                        setTextColor(Color.parseColor("#FDE047"))
-                        textSize = 12f
-                        setPadding(dp(6), dp(4), dp(6), dp(2))
-                        setOnClickListener {
-                            onReplayPointer(msg.pointerX, msg.pointerY, msg.pointerLabel)
-                        }
-                    }
-                    wrapper.addView(replayChip)
-                }
-
-                container.addView(wrapper)
-            }
-
-            if (currentState == BubbleState.THINKING) {
-                val thinkingBg = GradientDrawable().apply {
-                    setColor(Color.parseColor("#1B2840"))
-                    cornerRadius = dp(14).toFloat()
-                    setStroke(dp(1), Color.parseColor("#38BDF8"))
-                }
-                val thinkingTv = TextView(context).apply {
-                    text = "✦ Pip is thinking..."
-                    setTextColor(Color.parseColor("#7DD3FC"))
-                    textSize = 13.5f
-                    typeface = Typeface.DEFAULT_BOLD
-                    background = thinkingBg
-                    setPadding(dp(12), dp(8), dp(12), dp(8))
-                }
-                val wrapper = LinearLayout(context).apply {
-                    orientation = LinearLayout.VERTICAL
-                    gravity = Gravity.START
-                    setPadding(0, dp(4), 0, dp(4))
-                    addView(thinkingTv)
-                }
-                container.addView(wrapper)
-
-                thinkingRowAnimator = ValueAnimator.ofFloat(0.45f, 1.0f).apply {
-                    duration = 700L
-                    repeatMode = ValueAnimator.REVERSE
-                    repeatCount = ValueAnimator.INFINITE
-                    addUpdateListener { anim ->
-                        thinkingTv.alpha = anim.animatedValue as Float
-                    }
-                    start()
-                }
-            }
-
-            messagesScroll?.post { messagesScroll?.fullScroll(View.FOCUS_DOWN) }
+            container.addView(intro)
+            return
         }
+
+        messages.forEach { msg ->
+            val wrapper = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = if (msg.isUser) Gravity.END else Gravity.START
+                setPadding(0, dp(4), 0, dp(4))
+            }
+
+            val bubbleBg = GradientDrawable().apply {
+                setColor(Color.parseColor(if (msg.isUser) "#1E3A5F" else "#1E293B"))
+                cornerRadius = dp(14).toFloat()
+            }
+
+            val tv = TextView(context).apply {
+                text = msg.text
+                setTextColor(Color.WHITE)
+                textSize = 13.5f
+                background = bubbleBg
+                setPadding(dp(12), dp(8), dp(12), dp(8))
+            }
+            wrapper.addView(tv)
+
+            if (!msg.isUser && msg.pointerX != null && msg.pointerY != null) {
+                val replayChip = TextView(context).apply {
+                    text = "◎ Highlight spot${msg.pointerLabel?.let { ": $it" } ?: ""}"
+                    setTextColor(Color.parseColor("#FDE047"))
+                    textSize = 12f
+                    setPadding(dp(6), dp(4), dp(6), dp(2))
+                    setOnClickListener {
+                        onReplayPointer(msg.pointerX, msg.pointerY, msg.pointerLabel)
+                    }
+                }
+                wrapper.addView(replayChip)
+            }
+
+            container.addView(wrapper)
+        }
+
+        if (currentState == BubbleState.THINKING) {
+            val thinkingBg = GradientDrawable().apply {
+                setColor(Color.parseColor("#1B2840"))
+                cornerRadius = dp(14).toFloat()
+                setStroke(dp(1), Color.parseColor("#38BDF8"))
+            }
+            val thinkingTv = TextView(context).apply {
+                text = "✦ Pip is thinking..."
+                setTextColor(Color.parseColor("#7DD3FC"))
+                textSize = 13.5f
+                typeface = Typeface.DEFAULT_BOLD
+                background = thinkingBg
+                setPadding(dp(12), dp(8), dp(12), dp(8))
+            }
+            val wrapper = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.START
+                setPadding(0, dp(4), 0, dp(4))
+                addView(thinkingTv)
+            }
+            container.addView(wrapper)
+
+            thinkingRowAnimator = ValueAnimator.ofFloat(0.45f, 1.0f).apply {
+                duration = 700L
+                repeatMode = ValueAnimator.REVERSE
+                repeatCount = ValueAnimator.INFINITE
+                addUpdateListener { anim ->
+                    thinkingTv.alpha = anim.animatedValue as Float
+                }
+                start()
+            }
+        }
+
+        messagesScroll?.post { messagesScroll?.fullScroll(View.FOCUS_DOWN) }
     }
 
     private fun updateCardThinkingGlow(thinking: Boolean) {
@@ -728,11 +744,14 @@ class PipOverlayManager(
         y: Float,
         label: String?,
         autoPeekCard: Boolean = true,
+        restoreCardOnDismiss: Boolean = true,
         onFinished: (() -> Unit)? = null
     ) {
-        mainHandler.post {
-            removePointer()
+        runOnMain {
+            // Synchronously remove any prior pointer BEFORE adding the new one
+            removePointerNow()
             onPointerFinishedCallback = onFinished
+            restoreCardAfterPointer = restoreCardOnDismiss
 
             if (autoPeekCard && isCardShown) {
                 isPeekingForPointer = true
@@ -749,15 +768,14 @@ class PipOverlayManager(
             val winX = (targetX - boxSize / 2).coerceIn(0, (screenW - boxSize).coerceAtLeast(0))
             val winY = (targetY - boxSize / 2).coerceIn(0, (screenH - boxSize).coerceAtLeast(0))
 
-            // Omit FLAG_NOT_TOUCHABLE so One UI Game Booster treats this badge identically to Pip's bubble
             val host = FrameLayout(context).apply {
-                elevation = dp(8).toFloat()
-                setOnClickListener { removePointer() }
+                elevation = dp(10).toFloat()
+                setOnClickListener { removePointerNow() }
             }
 
             val outerGlowDrawable = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
-                setColor(Color.parseColor("#2A38BDF8"))
+                setColor(Color.parseColor("#3338BDF8"))
                 setStroke(dp(5), Color.parseColor("#38BDF8"))
             }
             val outerGlowView = View(context).apply {
@@ -770,7 +788,7 @@ class PipOverlayManager(
 
             val innerRingDrawable = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
-                setColor(Color.parseColor("#38FDE047"))
+                setColor(Color.parseColor("#44FDE047"))
                 setStroke(dp(4), Color.parseColor("#FDE047"))
             }
             val innerRingView = View(context).apply {
@@ -856,30 +874,34 @@ class PipOverlayManager(
     }
 
     fun removePointer() {
-        mainHandler.post {
-            mainHandler.removeCallbacks(pointerDismissRunnable)
-            pointerPulseAnimator?.cancel()
-            pointerPulseAnimator = null
+        runOnMain { removePointerNow() }
+    }
 
-            val hadPointer = pointerHostView != null
-            pointerHostView?.let {
-                try {
-                    windowManager.removeView(it)
-                } catch (_: Throwable) {
-                }
+    private fun removePointerNow() {
+        mainHandler.removeCallbacks(pointerDismissRunnable)
+        pointerPulseAnimator?.cancel()
+        pointerPulseAnimator = null
+
+        val hadPointer = pointerHostView != null
+        pointerHostView?.let {
+            try {
+                windowManager.removeView(it)
+            } catch (_: Throwable) {
             }
-            pointerHostView = null
+        }
+        pointerHostView = null
 
-            if (isPeekingForPointer) {
-                isPeekingForPointer = false
+        if (isPeekingForPointer) {
+            isPeekingForPointer = false
+            if (restoreCardAfterPointer) {
                 setCardPeekHidden(false)
             }
+        }
 
-            if (hadPointer) {
-                val cb = onPointerFinishedCallback
-                onPointerFinishedCallback = null
-                cb?.invoke()
-            }
+        if (hadPointer) {
+            val cb = onPointerFinishedCallback
+            onPointerFinishedCallback = null
+            cb?.invoke()
         }
     }
 
@@ -986,9 +1008,10 @@ class PipOverlayManager(
                 MotionEvent.ACTION_UP -> {
                     if (!moved) {
                         if (isPeekingForPointer) {
-                            removePointer()
+                            restoreCardAfterPointer = true
+                            removePointerNow()
                         } else if (isCardShown) {
-                            closeCard(notify = true)
+                            closeCardNow(notify = true)
                         } else {
                             onBubbleTapCallback?.invoke()
                         }
