@@ -118,7 +118,7 @@ class PipAccessibilityService : AccessibilityService() {
             onToggleWalkthrough = {
                 scope.launch { prefs.setWalkthroughMode(!settings.walkthroughMode) }
             },
-            onResetChat = { resetSession(clearGame = false) },
+            onResetChat = { resetSession(clearGame = true) },
             onGameOverride = { newTitle ->
                 detectedGameTitle = newTitle
                 overlay.updateMeta(detectedGameTitle, settings.voiceEnabled, settings.walkthroughMode)
@@ -198,14 +198,15 @@ class PipAccessibilityService : AccessibilityService() {
             ?.takeIf { it.isNotBlank() && it.length < 80 }
 
         currentForegroundPkg = resolvedPkg
-        if (resolvedPkg in settings.watchedPackages && titleHint != null) {
-            currentWindowHint = titleHint
-        }
-
-        if (resolvedPkg in settings.watchedPackages && activeSessionPkg != null && activeSessionPkg != resolvedPkg) {
-            resetSession(clearGame = true)
-        }
         if (resolvedPkg in settings.watchedPackages) {
+            if (titleHint != null) {
+                currentWindowHint = titleHint
+            }
+            if (activeSessionPkg != null && activeSessionPkg != resolvedPkg && !isSpeaking && !isListening && !isBusy) {
+                // Clear stale detected game title when moving to a different watched app, without wiping chat or speech
+                detectedGameTitle = null
+                overlay.updateMeta(detectedGameTitle, settings.voiceEnabled, settings.walkthroughMode)
+            }
             activeSessionPkg = resolvedPkg
             isTestingFromApp = false
         }

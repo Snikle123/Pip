@@ -151,6 +151,9 @@ class VoiceController(private val context: Context) {
     private var savedMusicVolume: Int? = null
     private var appliedDuckedVolume: Int? = null
 
+    private var activeBatchId: String = ""
+    private var lastBatchIndex: Int = 0
+
     init {
         createTtsEngine()
     }
@@ -324,27 +327,40 @@ class VoiceController(private val context: Context) {
                 return@post
             }
 
+            // Split long multi-paragraph replies into sentence chunks so TTS never stalls or cuts off
+            val chunks = splitIntoSpeechChunks(cleanText)
+            val batchId = UUID.randomUUID().toString()
+            activeBatchId = batchId
+            lastBatchIndex = chunks.lastIndex
+
             ensureAccessibilityStreamAudible()
             engageAudioDucking()
-            val utteranceId = UUID.randomUUID().toString()
 
             tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                 override fun onStart(id: String?) {
-                    mainHandler.post { onStart() }
+                    if (id == "${batchId}_0") {
+                        mainHandler.post { onStart() }
+                    }
                 }
 
                 override fun onDone(id: String?) {
-                    mainHandler.post {
-                        releaseAudioDucking()
-                        onDone()
+                    if (id == "${batchId}_$lastBatchIndex" && activeBatchId == batchId) {
+                        activeBatchId = ""
+                        mainHandler.post {
+                            releaseAudioDucking()
+                            onDone()
+                        }
                     }
                 }
 
                 @Deprecated("Deprecated in Java")
                 override fun onError(id: String?) {
-                    mainHandler.post {
-                        releaseAudioDucking()
-                        onDone()
+                    if (id != null && id.startsWith(batchId) && activeBatchId == batchId) {
+                        activeBatchId = ""
+                        mainHandler.post {
+                            releaseAudioDucking()
+                            onDone()
+                        }
                     }
                 }
             })
@@ -354,12 +370,39 @@ class VoiceController(private val context: Context) {
                 putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 1.0f)
             }
 
-            tts?.speak(cleanText, TextToSpeech.QUEUE_FLUSH, params, utteranceId)
+            chunks.forEachIndexed { index, chunk ->
+                val mode = if (index == 0) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
+                tts?.speak(chunk, mode, params, "${batchId}_$index")
+            }
         }
+    }
+
+    private fun splitIntoSpeechChunks(text: String): List<String> {
+        val rawSentences = text.split(Regex("(?<=[.!?])\\s+"))
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+
+        if (rawSentences.isEmpty()) return listOf(text)
+
+        val chunks = mutableListOf<String>()
+        val current = StringBuilder()
+        for (sentence in rawSentences) {
+            if (current.isNotEmpty() && current.length + sentence.length > 260) {
+                chunks.add(current.toString().trim())
+                current.clear()
+            }
+            if (current.isNotEmpty()) current.append(' ')
+            current.append(sentence)
+        }
+        if (current.isNotEmpty()) {
+            chunks.add(current.toString().trim())
+        }
+        return chunks.ifEmpty { listOf(text) }
     }
 
     fun stopSpeaking(restoreVolume: Boolean = true) {
         mainHandler.post {
+            activeBatchId = ""
             try {
                 tts?.stop()
             } catch (_: Throwable) {
@@ -442,6 +485,7 @@ class VoiceController(private val context: Context) {
 
     fun release() {
         mainHandler.post {
+            activeBatchId = ""
             try {
                 speechRecognizer?.destroy()
                 speechRecognizer = null
