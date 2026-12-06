@@ -733,7 +733,6 @@ class PipOverlayManager(
             val winX = (targetX - boxSize / 2).coerceIn(0, (screenW - boxSize).coerceAtLeast(0))
             val winY = (targetY - boxSize / 2).coerceIn(0, (screenH - boxSize).coerceAtLeast(0))
 
-            // Localized overlay window (same category as floating bubble so One UI never suppresses it)
             val host = FrameLayout(context)
 
             val outerGlowDrawable = GradientDrawable().apply {

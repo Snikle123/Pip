@@ -17,7 +17,7 @@ private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(na
 
 data class PipSettings(
     val apiKey: String = "",
-    val modelId: String = "gemini-4-hydrogen",
+    val modelId: String = "gemini-3.5-flash-lite",
     val fastThinking: Boolean = true,
     val voiceEnabled: Boolean = true,
     val voiceName: String = "",
@@ -77,7 +77,7 @@ class PipPreferences(private val context: Context) {
     val settingsFlow: Flow<PipSettings> = context.dataStore.data.map { prefs ->
         PipSettings(
             apiKey = prefs[Keys.API_KEY] ?: "",
-            modelId = prefs[Keys.MODEL_ID] ?: "gemini-4-hydrogen",
+            modelId = prefs[Keys.MODEL_ID] ?: "gemini-3.5-flash-lite",
             fastThinking = prefs[Keys.FAST_THINKING] ?: true,
             voiceEnabled = prefs[Keys.VOICE_ENABLED] ?: true,
             voiceName = prefs[Keys.VOICE_NAME] ?: "",
@@ -98,7 +98,7 @@ class PipPreferences(private val context: Context) {
     }
 
     suspend fun setModelId(value: String) {
-        context.dataStore.edit { it[Keys.MODEL_ID] = value.trim().ifEmpty { "gemini-4-hydrogen" } }
+        context.dataStore.edit { it[Keys.MODEL_ID] = value.trim().ifEmpty { "gemini-3.5-flash-lite" } }
     }
 
     suspend fun setFastThinking(fast: Boolean) {

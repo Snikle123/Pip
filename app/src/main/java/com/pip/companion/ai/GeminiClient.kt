@@ -13,14 +13,16 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
+import java.io.InterruptedIOException
+import java.net.SocketTimeoutException
 import java.util.concurrent.TimeUnit
 
 class GeminiClient {
 
     private val httpClient = OkHttpClient.Builder()
-        .connectTimeout(20, TimeUnit.SECONDS)
-        .readTimeout(60, TimeUnit.SECONDS)
-        .writeTimeout(30, TimeUnit.SECONDS)
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(35, TimeUnit.SECONDS)
+        .writeTimeout(20, TimeUnit.SECONDS)
         .build()
 
     suspend fun ask(
@@ -48,7 +50,7 @@ class GeminiClient {
             )
 
             val contents = JSONArray()
-            history.takeLast(10).forEach { msg ->
+            history.takeLast(8).forEach { msg ->
                 val turn = JSONObject().apply {
                     put("role", if (msg.isUser) "user" else "model")
                     put("parts", JSONArray().put(JSONObject().put("text", msg.text)))
@@ -77,35 +79,69 @@ class GeminiClient {
                     .put("parts", currentParts)
             )
 
-            val cleanModel = modelId.trim().removePrefix("models/")
-            val useThinkingConfig = fastThinking && supportsThinkingLevel(cleanModel)
+            val primaryModel = modelId.trim().removePrefix("models/").ifEmpty { "gemini-3.5-flash-lite" }
+            val fallbackModels = listOf(
+                primaryModel,
+                "gemini-3.5-flash-lite",
+                "gemini-3.8-flash",
+                "gemini-3.6-flash"
+            ).distinct()
 
-            val firstAttempt = executeRequest(
-                apiKey = apiKey,
-                cleanModel = cleanModel,
-                systemInstruction = systemInstruction,
-                contents = contents,
-                includeLowThinking = useThinkingConfig
-            )
+            var lastError: Throwable = RuntimeException("All Gemini models are currently busy.")
 
-            // Fallback cleanly if a custom/older model rejects thinkingConfig
-            if (firstAttempt.isFailure && useThinkingConfig) {
-                val msg = firstAttempt.exceptionOrNull()?.message.orEmpty()
-                if (msg.contains("400") && msg.contains("thinking", ignoreCase = true)) {
-                    return@withContext executeRequest(
-                        apiKey = apiKey,
-                        cleanModel = cleanModel,
-                        systemInstruction = systemInstruction,
-                        contents = contents,
-                        includeLowThinking = false
-                    )
+            for (candidate in fallbackModels) {
+                val useThinkingConfig = fastThinking && supportsThinkingLevel(candidate)
+                var attempt = executeRequest(
+                    apiKey = apiKey,
+                    cleanModel = candidate,
+                    systemInstruction = systemInstruction,
+                    contents = contents,
+                    includeLowThinking = useThinkingConfig
+                )
+
+                if (attempt.isFailure && useThinkingConfig) {
+                    val msg = attempt.exceptionOrNull()?.message.orEmpty()
+                    if (msg.contains("400") && msg.contains("thinking", ignoreCase = true)) {
+                        attempt = executeRequest(
+                            apiKey = apiKey,
+                            cleanModel = candidate,
+                            systemInstruction = systemInstruction,
+                            contents = contents,
+                            includeLowThinking = false
+                        )
+                    }
+                }
+
+                if (attempt.isSuccess) {
+                    return@withContext attempt
+                }
+
+                val err = attempt.exceptionOrNull() ?: lastError
+                lastError = err
+                if (!shouldRetryWithFallback(err)) {
+                    return@withContext Result.failure(err)
                 }
             }
 
-            firstAttempt
+            Result.failure(lastError)
         } catch (t: Throwable) {
             Result.failure(t)
         }
+    }
+
+    private fun shouldRetryWithFallback(err: Throwable): Boolean {
+        if (err is SocketTimeoutException || err is InterruptedIOException) return true
+        val msg = err.message.orEmpty().lowercase()
+        return msg.contains("(429)") ||
+            msg.contains("(500)") ||
+            msg.contains("(502)") ||
+            msg.contains("(503)") ||
+            msg.contains("(504)") ||
+            msg.contains("quota") ||
+            msg.contains("rate limit") ||
+            msg.contains("high demand") ||
+            msg.contains("overloaded") ||
+            msg.contains("timeout")
     }
 
     private fun executeRequest(
@@ -115,66 +151,70 @@ class GeminiClient {
         contents: JSONArray,
         includeLowThinking: Boolean
     ): Result<GeminiResult> {
-        val genConfig = JSONObject().apply {
-            put("temperature", 0.4)
-            put("maxOutputTokens", 2048)
-            if (includeLowThinking) {
-                put("thinkingConfig", JSONObject().put("thinkingLevel", "LOW"))
-            }
-        }
-
-        val payload = JSONObject().apply {
-            put(
-                "system_instruction",
-                JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemInstruction)))
-            )
-            put("contents", contents)
-            put("generationConfig", genConfig)
-        }
-
-        val url = "https://generativelanguage.googleapis.com/v1beta/models/$cleanModel:generateContent"
-        val request = Request.Builder()
-            .url(url)
-            .addHeader("Content-Type", "application/json")
-            .addHeader("x-goog-api-key", apiKey.trim())
-            .post(payload.toString().toRequestBody("application/json".toMediaType()))
-            .build()
-
-        httpClient.newCall(request).execute().use { response ->
-            val bodyString = response.body?.string().orEmpty()
-            if (!response.isSuccessful) {
-                val apiMsg = try {
-                    JSONObject(bodyString).optJSONObject("error")?.optString("message")
-                } catch (_: Throwable) {
-                    null
+        return try {
+            val genConfig = JSONObject().apply {
+                put("temperature", 0.4)
+                put("maxOutputTokens", 1536)
+                if (includeLowThinking) {
+                    put("thinkingConfig", JSONObject().put("thinkingLevel", "LOW"))
                 }
-                return Result.failure(
-                    RuntimeException("Gemini error (${response.code}): ${apiMsg ?: bodyString.take(180)}")
+            }
+
+            val payload = JSONObject().apply {
+                put(
+                    "system_instruction",
+                    JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemInstruction)))
                 )
+                put("contents", contents)
+                put("generationConfig", genConfig)
             }
 
-            val json = JSONObject(bodyString)
-            val candidates = json.optJSONArray("candidates")
-            val parts = candidates?.optJSONObject(0)
-                ?.optJSONObject("content")
-                ?.optJSONArray("parts")
+            val url = "https://generativelanguage.googleapis.com/v1beta/models/$cleanModel:generateContent"
+            val request = Request.Builder()
+                .url(url)
+                .addHeader("Content-Type", "application/json")
+                .addHeader("x-goog-api-key", apiKey.trim())
+                .post(payload.toString().toRequestBody("application/json".toMediaType()))
+                .build()
 
-            val rawBuilder = StringBuilder()
-            if (parts != null) {
-                for (i in 0 until parts.length()) {
-                    val part = parts.optJSONObject(i) ?: continue
-                    if (part.optBoolean("thought", false)) continue
-                    val text = part.optString("text", "")
-                    if (text.isNotEmpty()) rawBuilder.append(text)
+            httpClient.newCall(request).execute().use { response ->
+                val bodyString = response.body?.string().orEmpty()
+                if (!response.isSuccessful) {
+                    val apiMsg = try {
+                        JSONObject(bodyString).optJSONObject("error")?.optString("message")
+                    } catch (_: Throwable) {
+                        null
+                    }
+                    return Result.failure(
+                        RuntimeException("Gemini error (${response.code}): ${apiMsg ?: bodyString.take(180)}")
+                    )
                 }
-            }
 
-            val rawText = rawBuilder.toString().trim()
-            if (rawText.isEmpty()) {
-                return Result.failure(RuntimeException("Pip received an empty response."))
-            }
+                val json = JSONObject(bodyString)
+                val candidates = json.optJSONArray("candidates")
+                val parts = candidates?.optJSONObject(0)
+                    ?.optJSONObject("content")
+                    ?.optJSONArray("parts")
 
-            return Result.success(parseStructuredTags(rawText))
+                val rawBuilder = StringBuilder()
+                if (parts != null) {
+                    for (i in 0 until parts.length()) {
+                        val part = parts.optJSONObject(i) ?: continue
+                        if (part.optBoolean("thought", false)) continue
+                        val text = part.optString("text", "")
+                        if (text.isNotEmpty()) rawBuilder.append(text)
+                    }
+                }
+
+                val rawText = rawBuilder.toString().trim()
+                if (rawText.isEmpty()) {
+                    return Result.failure(RuntimeException("Pip received an empty response."))
+                }
+
+                Result.success(parseStructuredTags(rawText))
+            }
+        } catch (t: Throwable) {
+            Result.failure(t)
         }
     }
 
@@ -210,10 +250,10 @@ class GeminiClient {
             KNOWN SESSION CONTEXT:
             ${contextLines.ifBlank { "- Identify the game from the screenshot if visible." }}
 
-            OPTIONAL METADATA TAGS (put on their own line at the very top of your reply when helpful; they are stripped before speaking):
+            REQUIRED METADATA TAGS (put on their own line at the very top of your reply; they are stripped before speaking):
             1. If you identify the game (or refine it), include:
                [GAME:Exact Game Title]
-            2. ONLY when the player asks where something is on screen (a switch, item, HUD element, menu option, enemy weak point, or path visible in the screenshot), include ONE normalized screen coordinate tag where x and y are decimals between 0.0 and 1.0 (0,0 = top-left; 1,1 = bottom-right):
+            2. Whenever your answer refers to ANY visible door, switch, item, NPC, enemy, HUD element, menu option, or path/destination on screen (including questions like "Where should I go?" or "What do I do here?"), ALWAYS include ONE normalized screen coordinate tag where x and y are decimals between 0.00 and 1.00 (0,0 = top-left; 1,1 = bottom-right):
                [POINT:0.50,0.50|Short Label]
         """.trimIndent()
     }
