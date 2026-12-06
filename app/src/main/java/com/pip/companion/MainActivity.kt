@@ -17,10 +17,11 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -81,7 +82,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
@@ -355,18 +358,18 @@ private fun PipDashboardScreen(
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Box(
+                    Image(
+                        painter = painterResource(id = R.drawable.pip_mascot),
+                        contentDescription = "Pip Mascot",
+                        contentScale = ContentScale.Crop,
                         modifier = Modifier
-                            .size(44.dp)
+                            .size(48.dp)
                             .clip(CircleShape)
-                            .background(Color(0xFF38BDF8)),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text("•••", color = Color(0xFF0F172A), fontWeight = FontWeight.ExtraBold, fontSize = 16.sp)
-                    }
+                            .border(2.dp, Color(0xFF38BDF8), CircleShape)
+                    )
                     Spacer(Modifier.width(12.dp))
                     Column {
-                        Text("Pip v1.3.4", color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold)
+                        Text("Pip v1.3.5", color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold)
                         Text("AI Gaming Overlay Companion", color = Color(0xFF94A3B8), fontSize = 13.sp)
                     }
                 }

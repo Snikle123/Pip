@@ -4,6 +4,7 @@ import android.animation.ArgbEvaluator
 import android.animation.ValueAnimator
 import android.content.Context
 import android.graphics.Color
+import android.graphics.Outline
 import android.graphics.PixelFormat
 import android.graphics.Rect
 import android.graphics.Typeface
@@ -16,6 +17,7 @@ import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.ViewOutlineProvider
 import android.view.ViewTreeObserver
 import android.view.WindowInsets
 import android.view.WindowManager
@@ -23,9 +25,11 @@ import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import com.pip.companion.R
 import com.pip.companion.model.BubbleState
 import com.pip.companion.model.ChatMessage
 import kotlin.math.abs
@@ -59,7 +63,6 @@ class PipOverlayManager(
     private var bubbleView: FrameLayout? = null
     private var bubbleParams: WindowManager.LayoutParams? = null
     private var bubbleRingDrawable: GradientDrawable? = null
-    private var bubbleIconText: TextView? = null
     private var pulseAnimator: ValueAnimator? = null
 
     private var cardView: FrameLayout? = null
@@ -100,8 +103,19 @@ class PipOverlayManager(
 
     private val dimRunnable = Runnable {
         if (currentState == BubbleState.IDLE && !isCardShown) {
-            bubbleView?.animate()?.alpha(0.32f)?.setDuration(400L)?.start()
+            bubbleView?.animate()?.alpha(0.38f)?.setDuration(400L)?.start()
         }
+    }
+
+    private fun makeCircularMascotView(): ImageView = ImageView(context).apply {
+        setImageResource(R.drawable.pip_mascot)
+        scaleType = ImageView.ScaleType.CENTER_CROP
+        outlineProvider = object : ViewOutlineProvider() {
+            override fun getOutline(view: View, outline: Outline) {
+                outline.setOval(0, 0, view.width, view.height)
+            }
+        }
+        clipToOutline = true
     }
 
     fun currentOrientationBucket(): String {
@@ -124,7 +138,7 @@ class PipOverlayManager(
             }
 
             val bounds = windowManager.currentWindowMetrics.bounds
-            val size = dp(54)
+            val size = dp(56)
             val defaultX = bounds.width() - size - dp(12)
             val defaultY = dp(84)
             val startX = (savedPosition?.first ?: defaultX).coerceIn(0, (bounds.width() - size).coerceAtLeast(0))
@@ -137,19 +151,19 @@ class PipOverlayManager(
             }
             bubbleRingDrawable = ring
 
-            val icon = TextView(context).apply {
-                text = "•••"
-                setTextColor(Color.WHITE)
-                textSize = 15f
-                typeface = Typeface.DEFAULT_BOLD
-                gravity = Gravity.CENTER
-            }
-            bubbleIconText = icon
-
+            val mascot = makeCircularMascotView()
+            val pad = dp(3)
             val container = FrameLayout(context).apply {
                 background = ring
                 elevation = dp(6).toFloat()
-                addView(icon, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+                setPadding(pad, pad, pad, pad)
+                addView(
+                    mascot,
+                    FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT
+                    )
+                )
             }
 
             val params = WindowManager.LayoutParams(
@@ -290,12 +304,13 @@ class PipOverlayManager(
             }
             cardColumn = column
 
-            // Header Row
+            // Header Row with Pip Mascot Avatar
             val headerRow = LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
             }
 
+            val headerMascot = makeCircularMascotView()
             val title = TextView(context).apply {
                 setTextColor(Color.WHITE)
                 textSize = 14.5f
@@ -329,6 +344,12 @@ class PipOverlayManager(
                 setOnClickListener { closeCardNow(notify = true) }
             }
 
+            headerRow.addView(
+                headerMascot,
+                LinearLayout.LayoutParams(dp(26), dp(26)).apply {
+                    marginEnd = dp(8)
+                }
+            )
             headerRow.addView(title, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
             headerRow.addView(editTitleBtn)
             headerRow.addView(modePill)
@@ -684,19 +705,38 @@ class PipOverlayManager(
                 cornerRadius = dp(14).toFloat()
                 setStroke(dp(1), Color.parseColor("#38BDF8"))
             }
+            val thinkingRow = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                background = thinkingBg
+                setPadding(dp(10), dp(7), dp(12), dp(7))
+            }
+            val miniMascot = makeCircularMascotView()
             val thinkingTv = TextView(context).apply {
-                text = "✦ Pip is thinking..."
+                text = "Pip is thinking..."
                 setTextColor(Color.parseColor("#7DD3FC"))
                 textSize = 13.5f
                 typeface = Typeface.DEFAULT_BOLD
-                background = thinkingBg
-                setPadding(dp(12), dp(8), dp(12), dp(8))
             }
+            thinkingRow.addView(
+                miniMascot,
+                LinearLayout.LayoutParams(dp(20), dp(20)).apply {
+                    marginEnd = dp(8)
+                }
+            )
+            thinkingRow.addView(thinkingTv)
+
             val wrapper = LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL
                 gravity = Gravity.START
                 setPadding(0, dp(4), 0, dp(4))
-                addView(thinkingTv)
+                addView(
+                    thinkingRow,
+                    LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    )
+                )
             }
             container.addView(wrapper)
 
@@ -705,7 +745,7 @@ class PipOverlayManager(
                 repeatMode = ValueAnimator.REVERSE
                 repeatCount = ValueAnimator.INFINITE
                 addUpdateListener { anim ->
-                    thinkingTv.alpha = anim.animatedValue as Float
+                    thinkingRow.alpha = anim.animatedValue as Float
                 }
                 start()
             }
@@ -748,7 +788,6 @@ class PipOverlayManager(
         onFinished: (() -> Unit)? = null
     ) {
         runOnMain {
-            // Synchronously remove any prior pointer BEFORE adding the new one
             removePointerNow()
             onPointerFinishedCallback = onFinished
             restoreCardAfterPointer = restoreCardOnDismiss
@@ -925,7 +964,7 @@ class PipOverlayManager(
 
     private fun refreshCardHeader() {
         val title = currentGameTitle?.takeIf { it.isNotBlank() } ?: "Pip"
-        titleTextView?.text = "● $title"
+        titleTextView?.text = title
         modePillView?.text = if (currentWalkthroughMode) "Guide" else "Hint"
         voiceToggleView?.text = if (currentVoiceEnabled) "🔊" else "🔇"
     }
@@ -1049,15 +1088,15 @@ class PipOverlayManager(
         val ring = bubbleRingDrawable ?: return
         pulseAnimator?.cancel()
 
-        val (strokeColor, symbol, shouldPulse) = when (currentState) {
-            BubbleState.IDLE -> Triple("#38BDF8", "•••", false)
-            BubbleState.LISTENING -> Triple("#22C55E", "🎤", true)
-            BubbleState.THINKING -> Triple("#FBBF24", "✦", true)
-            BubbleState.SPEAKING -> Triple("#A855F7", "🔊", true)
+        // Keep mascot visible at all times; signal state via ring color & pulse
+        val (strokeColor, shouldPulse) = when (currentState) {
+            BubbleState.IDLE -> "#38BDF8" to false
+            BubbleState.LISTENING -> "#22C55E" to true
+            BubbleState.THINKING -> "#FBBF24" to true
+            BubbleState.SPEAKING -> "#A855F7" to true
         }
 
         ring.setStroke(dp(3), Color.parseColor(strokeColor))
-        bubbleIconText?.text = symbol
         bubbleView?.scaleX = 1f
         bubbleView?.scaleY = 1f
 
