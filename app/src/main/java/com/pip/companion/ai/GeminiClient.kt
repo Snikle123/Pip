@@ -251,7 +251,7 @@ class GeminiClient {
             ${contextLines.ifBlank { "- Identify the game from the screenshot if visible." }}
 
             REQUIRED METADATA TAGS (put on their own line at the very top of your reply; they are stripped before speaking):
-            1. If you identify the game (or refine it), include:
+            1. ONLY if the screenshot shows an actual video game (never for Android home screens, settings menus, or the Pip companion app itself), include:
                [GAME:Exact Game Title]
             2. Whenever your answer refers to ANY visible door, switch, item, NPC, enemy, HUD element, menu option, or path/destination on screen (including questions like "Where should I go?" or "What do I do here?"), ALWAYS include ONE normalized screen coordinate tag where x and y are decimals between 0.00 and 1.00 (0,0 = top-left; 1,1 = bottom-right):
                [POINT:0.50,0.50|Short Label]

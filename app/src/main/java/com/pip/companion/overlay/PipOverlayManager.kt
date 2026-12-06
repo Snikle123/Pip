@@ -45,6 +45,7 @@ class PipOverlayManager(
     private val onGameOverride: (String) -> Unit,
     private val onPositionChanged: (bucket: String, x: Int, y: Int) -> Unit,
     private val onReplayPointer: (Float, Float, String?) -> Unit,
+    private val onRepeatSpeech: (String) -> Unit,
     private val onCardClosed: () -> Unit
 ) {
 
@@ -70,6 +71,7 @@ class PipOverlayManager(
     private var cardBgDrawable: GradientDrawable? = null
     private var cardBorderAnimator: ValueAnimator? = null
     private var thinkingRowAnimator: ValueAnimator? = null
+    private var thinkingDotsRunnable: Runnable? = null
     private var cardParams: WindowManager.LayoutParams? = null
     private var cardLayoutListener: ViewTreeObserver.OnGlobalLayoutListener? = null
     private var titleTextView: TextView? = null
@@ -140,7 +142,7 @@ class PipOverlayManager(
             val bounds = windowManager.currentWindowMetrics.bounds
             val size = dp(56)
             val defaultX = bounds.width() - size - dp(12)
-            val defaultY = dp(84)
+            val defaultY = dp(142)
             val startX = (savedPosition?.first ?: defaultX).coerceIn(0, (bounds.width() - size).coerceAtLeast(0))
             val startY = (savedPosition?.second ?: defaultY).coerceIn(0, (bounds.height() - size).coerceAtLeast(0))
 
@@ -218,7 +220,7 @@ class PipOverlayManager(
             val bounds = windowManager.currentWindowMetrics.bounds
             val size = params.width
             val x = (savedPosition?.first ?: (bounds.width() - size - dp(12))).coerceIn(0, (bounds.width() - size).coerceAtLeast(0))
-            val y = (savedPosition?.second ?: dp(84)).coerceIn(0, (bounds.height() - size).coerceAtLeast(0))
+            val y = (savedPosition?.second ?: dp(142)).coerceIn(0, (bounds.height() - size).coerceAtLeast(0))
             params.x = x
             params.y = y
             try {
@@ -389,7 +391,7 @@ class PipOverlayManager(
             gameEditInput = editInput
             column.addView(editRow)
 
-            // Live status banner
+            // Live status banner (shown only for Listening / Speaking / errors; hidden during Thinking)
             val statusView = TextView(context).apply {
                 setTextColor(Color.parseColor("#38BDF8"))
                 textSize = 12f
@@ -565,14 +567,20 @@ class PipOverlayManager(
         runOnMain { closeCardNow(notify) }
     }
 
+    private fun stopThinkingAnimations() {
+        thinkingRowAnimator?.cancel()
+        thinkingRowAnimator = null
+        thinkingDotsRunnable?.let { mainHandler.removeCallbacks(it) }
+        thinkingDotsRunnable = null
+    }
+
     private fun closeCardNow(notify: Boolean) {
         val wasOpen = isCardShown
         isPeekingForPointer = false
         onPointerFinishedCallback = null
         cardBorderAnimator?.cancel()
         cardBorderAnimator = null
-        thinkingRowAnimator?.cancel()
-        thinkingRowAnimator = null
+        stopThinkingAnimations()
 
         cardView?.let { view ->
             cardLayoutListener?.let { listener ->
@@ -612,8 +620,9 @@ class PipOverlayManager(
             updateBubbleVisuals()
             updateCardThinkingGlow(state == BubbleState.THINKING)
 
+            // Hide top statusBannerView during THINKING so only the prominent in-chat thinking card shows
             statusBannerView?.apply {
-                if (statusMessage.isNullOrBlank()) {
+                if (statusMessage.isNullOrBlank() || state == BubbleState.THINKING) {
                     visibility = View.GONE
                 } else {
                     text = statusMessage
@@ -646,17 +655,16 @@ class PipOverlayManager(
     private fun renderMessagesNow(messages: List<ChatMessage>) {
         lastMessages = messages.toList()
         val container = messagesContainer ?: return
-        thinkingRowAnimator?.cancel()
-        thinkingRowAnimator = null
+        stopThinkingAnimations()
         container.removeAllViews()
 
         if (messages.isEmpty() && currentState != BubbleState.THINKING) {
-            val gameLabel = currentGameTitle ?: "your game"
+            val gameLabel = resolvedDisplayTitle().takeIf { it != "Pip" } ?: "your game"
             val intro = TextView(context).apply {
-                text = "Ask Pip about $gameLabel: tips, puzzles, where to go next, or how to beat a boss.\n\nTap 🎤 to ask out loud, or tap ✎ above to set the game name."
-                setTextColor(Color.parseColor("#CBD5E1"))
+                text = "Ask Pip anything about $gameLabel."
+                setTextColor(Color.parseColor("#94A3B8"))
                 textSize = 13.5f
-                setPadding(dp(4), dp(4), dp(4), dp(4))
+                setPadding(dp(4), dp(8), dp(4), dp(4))
             }
             container.addView(intro)
             return
@@ -683,17 +691,41 @@ class PipOverlayManager(
             }
             wrapper.addView(tv)
 
-            if (!msg.isUser && msg.pointerX != null && msg.pointerY != null) {
-                val replayChip = TextView(context).apply {
-                    text = "◎ Highlight spot${msg.pointerLabel?.let { ": $it" } ?: ""}"
-                    setTextColor(Color.parseColor("#FDE047"))
-                    textSize = 12f
-                    setPadding(dp(6), dp(4), dp(6), dp(2))
-                    setOnClickListener {
-                        onReplayPointer(msg.pointerX, msg.pointerY, msg.pointerLabel)
-                    }
+            if (!msg.isUser) {
+                val actionsRow = LinearLayout(context).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(dp(4), dp(4), dp(4), dp(2))
                 }
-                wrapper.addView(replayChip)
+
+                val repeatChip = TextView(context).apply {
+                    text = "🔁 Repeat"
+                    setTextColor(Color.parseColor("#7DD3FC"))
+                    textSize = 12f
+                    setPadding(0, dp(2), dp(12), dp(2))
+                    setOnClickListener { onRepeatSpeech(msg.text) }
+                }
+                actionsRow.addView(repeatChip)
+
+                if (msg.pointerX != null && msg.pointerY != null) {
+                    val replayChip = TextView(context).apply {
+                        text = "◎ Highlight spot${msg.pointerLabel?.let { ": $it" } ?: ""}"
+                        setTextColor(Color.parseColor("#FDE047"))
+                        textSize = 12f
+                        maxLines = 1
+                        ellipsize = TextUtils.TruncateAt.END
+                        setPadding(0, dp(2), 0, dp(2))
+                        setOnClickListener {
+                            onReplayPointer(msg.pointerX, msg.pointerY, msg.pointerLabel)
+                        }
+                    }
+                    actionsRow.addView(
+                        replayChip,
+                        LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                    )
+                }
+
+                wrapper.addView(actionsRow)
             }
 
             container.addView(wrapper)
@@ -702,26 +734,26 @@ class PipOverlayManager(
         if (currentState == BubbleState.THINKING) {
             val thinkingBg = GradientDrawable().apply {
                 setColor(Color.parseColor("#1B2840"))
-                cornerRadius = dp(14).toFloat()
-                setStroke(dp(1), Color.parseColor("#38BDF8"))
+                cornerRadius = dp(16).toFloat()
+                setStroke(dp(2), Color.parseColor("#38BDF8"))
             }
             val thinkingRow = LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
                 background = thinkingBg
-                setPadding(dp(10), dp(7), dp(12), dp(7))
+                setPadding(dp(14), dp(10), dp(16), dp(10))
             }
             val miniMascot = makeCircularMascotView()
             val thinkingTv = TextView(context).apply {
                 text = "Pip is thinking..."
-                setTextColor(Color.parseColor("#7DD3FC"))
-                textSize = 13.5f
+                setTextColor(Color.parseColor("#E0F2FE"))
+                textSize = 14.5f
                 typeface = Typeface.DEFAULT_BOLD
             }
             thinkingRow.addView(
                 miniMascot,
-                LinearLayout.LayoutParams(dp(20), dp(20)).apply {
-                    marginEnd = dp(8)
+                LinearLayout.LayoutParams(dp(26), dp(26)).apply {
+                    marginEnd = dp(10)
                 }
             )
             thinkingRow.addView(thinkingTv)
@@ -729,7 +761,7 @@ class PipOverlayManager(
             val wrapper = LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL
                 gravity = Gravity.START
-                setPadding(0, dp(4), 0, dp(4))
+                setPadding(0, dp(6), 0, dp(4))
                 addView(
                     thinkingRow,
                     LinearLayout.LayoutParams(
@@ -740,15 +772,38 @@ class PipOverlayManager(
             }
             container.addView(wrapper)
 
-            thinkingRowAnimator = ValueAnimator.ofFloat(0.45f, 1.0f).apply {
-                duration = 700L
+            val evaluator = ArgbEvaluator()
+            val cyan = Color.parseColor("#38BDF8")
+            val gold = Color.parseColor("#FBBF24")
+            thinkingRowAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+                duration = 800L
                 repeatMode = ValueAnimator.REVERSE
                 repeatCount = ValueAnimator.INFINITE
                 addUpdateListener { anim ->
-                    thinkingRow.alpha = anim.animatedValue as Float
+                    val fraction = anim.animatedValue as Float
+                    thinkingRow.alpha = 0.72f + (0.28f * fraction)
+                    val border = evaluator.evaluate(fraction, cyan, gold) as Int
+                    thinkingBg.setStroke(dp(2), border)
                 }
                 start()
             }
+
+            var step = 0
+            val dotsTask = object : Runnable {
+                override fun run() {
+                    if (currentState != BubbleState.THINKING) return
+                    step = (step + 1) % 3
+                    val suffix = when (step) {
+                        0 -> "."
+                        1 -> ".."
+                        else -> "..."
+                    }
+                    thinkingTv.text = "Pip is thinking$suffix"
+                    mainHandler.postDelayed(this, 420L)
+                }
+            }
+            thinkingDotsRunnable = dotsTask
+            mainHandler.postDelayed(dotsTask, 420L)
         }
 
         messagesScroll?.post { messagesScroll?.fullScroll(View.FOCUS_DOWN) }
@@ -957,14 +1012,26 @@ class PipOverlayManager(
         if (row.visibility == View.VISIBLE) {
             row.visibility = View.GONE
         } else {
-            gameEditInput?.setText(currentGameTitle.orEmpty())
+            val clean = resolvedDisplayTitle().takeIf { it != "Pip" }.orEmpty()
+            gameEditInput?.setText(clean)
             row.visibility = View.VISIBLE
         }
     }
 
+    private fun resolvedDisplayTitle(): String {
+        val raw = currentGameTitle?.trim().orEmpty()
+        if (raw.isEmpty() ||
+            raw.equals("Pip", ignoreCase = true) ||
+            raw.contains("Pip Overlay", ignoreCase = true) ||
+            raw.contains("Pip Gaming", ignoreCase = true)
+        ) {
+            return "Pip"
+        }
+        return raw
+    }
+
     private fun refreshCardHeader() {
-        val title = currentGameTitle?.takeIf { it.isNotBlank() } ?: "Pip"
-        titleTextView?.text = title
+        titleTextView?.text = resolvedDisplayTitle()
         modePillView?.text = if (currentWalkthroughMode) "Guide" else "Hint"
         voiceToggleView?.text = if (currentVoiceEnabled) "🔊" else "🔇"
     }
@@ -1088,7 +1155,6 @@ class PipOverlayManager(
         val ring = bubbleRingDrawable ?: return
         pulseAnimator?.cancel()
 
-        // Keep mascot visible at all times; signal state via ring color & pulse
         val (strokeColor, shouldPulse) = when (currentState) {
             BubbleState.IDLE -> "#38BDF8" to false
             BubbleState.LISTENING -> "#22C55E" to true

@@ -280,6 +280,9 @@ private fun PipDashboardScreen(
     var apiKeyDraft by remember(settings.apiKey) { mutableStateOf(settings.apiKey) }
     var showApiKey by remember { mutableStateOf(false) }
     var customModelDraft by remember(settings.modelId) { mutableStateOf(settings.modelId) }
+    var showCustomModelInput by remember(settings.modelId) {
+        mutableStateOf(AvailableModels.presets.none { it.id == settings.modelId })
+    }
     var appSearch by remember { mutableStateOf("") }
     var appFilter by remember { mutableStateOf(AppListFilter.ALL) }
     var installedApps by remember { mutableStateOf<List<InstalledAppItem>>(emptyList()) }
@@ -369,7 +372,7 @@ private fun PipDashboardScreen(
                     )
                     Spacer(Modifier.width(12.dp))
                     Column {
-                        Text("Pip v1.3.6", color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold)
+                        Text("Pip v1.3.7", color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold)
                         Text("AI Gaming Overlay Companion", color = Color(0xFF94A3B8), fontSize = 13.sp)
                     }
                 }
@@ -485,10 +488,11 @@ private fun PipDashboardScreen(
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     AvailableModels.presets.forEach { option ->
-                        val selected = settings.modelId == option.id
+                        val selected = !showCustomModelInput && settings.modelId == option.id
                         FilterChip(
                             selected = selected,
                             onClick = {
+                                showCustomModelInput = false
                                 customModelDraft = option.id
                                 scope.launch { prefs.setModelId(option.id) }
                             },
@@ -499,20 +503,31 @@ private fun PipDashboardScreen(
                             )
                         )
                     }
+                    FilterChip(
+                        selected = showCustomModelInput,
+                        onClick = { showCustomModelInput = !showCustomModelInput },
+                        label = { Text("Custom", fontSize = 12.sp) },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = Color(0xFFFBBF24),
+                            selectedLabelColor = Color(0xFF0F172A)
+                        )
+                    )
                 }
 
-                Spacer(Modifier.height(8.dp))
-                OutlinedTextField(
-                    value = customModelDraft,
-                    onValueChange = {
-                        customModelDraft = it
-                        scope.launch { prefs.setModelId(it) }
-                    },
-                    label = { Text("Active Model Endpoint ID") },
-                    singleLine = true,
-                    colors = textFieldColors(),
-                    modifier = Modifier.fillMaxWidth()
-                )
+                if (showCustomModelInput) {
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedTextField(
+                        value = customModelDraft,
+                        onValueChange = {
+                            customModelDraft = it
+                            scope.launch { prefs.setModelId(it) }
+                        },
+                        label = { Text("Custom Model Endpoint ID") },
+                        singleLine = true,
+                        colors = textFieldColors(),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
 
                 Spacer(Modifier.height(10.dp))
                 ToggleRow(

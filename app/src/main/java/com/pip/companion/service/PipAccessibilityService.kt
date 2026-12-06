@@ -137,6 +137,21 @@ class PipAccessibilityService : AccessibilityService() {
                     restoreCardOnDismiss = true
                 )
             },
+            onRepeatSpeech = { textToSpeak ->
+                if (!isListening && !isBusy) {
+                    autoMinimizeJob?.cancel()
+                    voice.stopSpeaking(restoreVolume = false)
+                    isSpeaking = true
+                    voice.speak(
+                        text = textToSpeak,
+                        onStart = { overlay.updateState(BubbleState.SPEAKING, "Speaking...") },
+                        onDone = {
+                            isSpeaking = false
+                            overlay.updateState(BubbleState.IDLE, null)
+                        }
+                    )
+                }
+            },
             onCardClosed = {
                 autoMinimizeJob?.cancel()
                 isTestingFromApp = false
@@ -434,7 +449,7 @@ class PipAccessibilityService : AccessibilityService() {
 
         chatHistory.add(ChatMessage(isUser = true, text = prompt))
         overlay.renderMessages(chatHistory)
-        overlay.updateState(BubbleState.THINKING, "Peeking at your screen...")
+        overlay.updateState(BubbleState.THINKING, "Thinking...")
 
         scope.launch {
             try {
@@ -446,8 +461,6 @@ class PipAccessibilityService : AccessibilityService() {
                 val romHint = if (settings.shizukuEnabled && !activeSessionPkg.isNullOrBlank()) {
                     shizuku.findRecentRomHint(activeSessionPkg!!)
                 } else null
-
-                overlay.updateState(BubbleState.THINKING, "Thinking...")
 
                 val result = gemini.ask(
                     apiKey = settings.apiKey,
@@ -466,8 +479,14 @@ class PipAccessibilityService : AccessibilityService() {
 
                 result.fold(
                     onSuccess = { reply ->
-                        if (!reply.detectedGame.isNullOrBlank() && detectedGameTitle.isNullOrBlank()) {
-                            detectedGameTitle = reply.detectedGame
+                        val candidateGame = reply.detectedGame?.trim()
+                        val isPipSelf = candidateGame != null && (
+                            candidateGame.equals("Pip", ignoreCase = true) ||
+                                candidateGame.contains("Pip Overlay", ignoreCase = true) ||
+                                candidateGame.contains("Pip Gaming", ignoreCase = true)
+                        )
+                        if (!candidateGame.isNullOrBlank() && !isPipSelf && detectedGameTitle.isNullOrBlank()) {
+                            detectedGameTitle = candidateGame
                             overlay.updateMeta(detectedGameTitle, settings.voiceEnabled, settings.walkthroughMode)
                         }
 
