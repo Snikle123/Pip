@@ -225,6 +225,22 @@ class PipOverlayManager(
         }
     }
 
+    private fun setCardPeekHidden(hidden: Boolean) {
+        val view = cardView ?: return
+        val params = cardParams ?: return
+        if (hidden) {
+            view.alpha = 0f
+            params.flags = params.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+        } else {
+            view.alpha = 1f
+            params.flags = params.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
+        }
+        try {
+            windowManager.updateViewLayout(view, params)
+        } catch (_: Throwable) {
+        }
+    }
+
     fun openCard(messages: List<ChatMessage>, gameTitle: String?, voiceEnabled: Boolean, walkthroughMode: Boolean) {
         mainHandler.post {
             currentGameTitle = gameTitle
@@ -236,7 +252,7 @@ class PipOverlayManager(
                 if (isPeekingForPointer) {
                     removePointer()
                 }
-                cardView?.visibility = View.VISIBLE
+                setCardPeekHidden(false)
                 refreshCardHeader()
                 renderMessages(lastMessages)
                 return@post
@@ -720,24 +736,28 @@ class PipOverlayManager(
 
             if (autoPeekCard && isCardShown) {
                 isPeekingForPointer = true
-                cardView?.visibility = View.GONE
+                setCardPeekHidden(true)
             }
 
             val bounds = windowManager.currentWindowMetrics.bounds
             val screenW = bounds.width().coerceAtLeast(1)
             val screenH = bounds.height().coerceAtLeast(1)
 
-            val boxSize = dp(190)
+            val boxSize = dp(170)
             val targetX = (screenW * x).toInt()
             val targetY = (screenH * y).toInt()
             val winX = (targetX - boxSize / 2).coerceIn(0, (screenW - boxSize).coerceAtLeast(0))
             val winY = (targetY - boxSize / 2).coerceIn(0, (screenH - boxSize).coerceAtLeast(0))
 
-            val host = FrameLayout(context)
+            // Omit FLAG_NOT_TOUCHABLE so One UI Game Booster treats this badge identically to Pip's bubble
+            val host = FrameLayout(context).apply {
+                elevation = dp(8).toFloat()
+                setOnClickListener { removePointer() }
+            }
 
             val outerGlowDrawable = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
-                setColor(Color.parseColor("#2238BDF8"))
+                setColor(Color.parseColor("#2A38BDF8"))
                 setStroke(dp(5), Color.parseColor("#38BDF8"))
             }
             val outerGlowView = View(context).apply {
@@ -745,12 +765,12 @@ class PipOverlayManager(
             }
             host.addView(
                 outerGlowView,
-                FrameLayout.LayoutParams(dp(116), dp(116), Gravity.CENTER)
+                FrameLayout.LayoutParams(dp(112), dp(112), Gravity.CENTER)
             )
 
             val innerRingDrawable = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
-                setColor(Color.parseColor("#33FDE047"))
+                setColor(Color.parseColor("#38FDE047"))
                 setStroke(dp(4), Color.parseColor("#FDE047"))
             }
             val innerRingView = View(context).apply {
@@ -758,7 +778,7 @@ class PipOverlayManager(
             }
             host.addView(
                 innerRingView,
-                FrameLayout.LayoutParams(dp(78), dp(78), Gravity.CENTER)
+                FrameLayout.LayoutParams(dp(74), dp(74), Gravity.CENTER)
             )
 
             if (!label.isNullOrBlank()) {
@@ -777,7 +797,7 @@ class PipOverlayManager(
                     background = pillBg
                     setPadding(dp(10), dp(4), dp(10), dp(4))
                 }
-                val pillGravity = if (winY > dp(40)) {
+                val pillGravity = if (winY > dp(36)) {
                     Gravity.TOP or Gravity.CENTER_HORIZONTAL
                 } else {
                     Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
@@ -796,8 +816,7 @@ class PipOverlayManager(
                 boxSize,
                 boxSize,
                 WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
-                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                     WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
                 PixelFormat.TRANSLUCENT
             ).apply {
@@ -810,7 +829,7 @@ class PipOverlayManager(
                 windowManager.addView(host, params)
                 pointerHostView = host
 
-                pointerPulseAnimator = ValueAnimator.ofFloat(0.88f, 1.15f).apply {
+                pointerPulseAnimator = ValueAnimator.ofFloat(0.90f, 1.14f).apply {
                     duration = 600L
                     repeatMode = ValueAnimator.REVERSE
                     repeatCount = ValueAnimator.INFINITE
@@ -823,11 +842,11 @@ class PipOverlayManager(
                 }
 
                 mainHandler.removeCallbacks(pointerDismissRunnable)
-                mainHandler.postDelayed(pointerDismissRunnable, 5500L)
+                mainHandler.postDelayed(pointerDismissRunnable, 5000L)
             } catch (_: Throwable) {
                 if (isPeekingForPointer) {
                     isPeekingForPointer = false
-                    if (isCardShown) cardView?.visibility = View.VISIBLE
+                    setCardPeekHidden(false)
                 }
                 val cb = onPointerFinishedCallback
                 onPointerFinishedCallback = null
@@ -853,9 +872,7 @@ class PipOverlayManager(
 
             if (isPeekingForPointer) {
                 isPeekingForPointer = false
-                if (isCardShown) {
-                    cardView?.visibility = View.VISIBLE
-                }
+                setCardPeekHidden(false)
             }
 
             if (hadPointer) {
